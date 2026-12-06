@@ -1,7 +1,9 @@
 ---- MODULE RecordingHandover ----
 EXTENDS Naturals, TLC
 
-CONSTANTS Recording, OtherRecording, MaxAttempts, MaxDifferences, MaxCleanupAttempts
+CONSTANTS Recording, OtherRecording, MaxAttempts, MaxDifferences, MaxCleanupAttempts,
+          OldReasonNone, OldReasonFolderGone, OldReasonFolderFull, OldReasonNameConflict, OldReasonDifferentCopies,
+          OldReplyNone, OldReplyOk, OldReplyAbsent, OldReplySame, OldReplyDifferent, OldReplyTaken, OldReplyFolderGone, OldReplyFolderFull, OldReplyRemoveFailed
 
 VARIABLES outcome, phase, reason, attempt, round, differences,
           cleanup, cleanupReason, cleanupTry, intent, wire, caller, reply, execution,
@@ -23,8 +25,10 @@ OtherName == [directory |-> "folder", prefix |-> "", name |-> OtherRecording]
 Names == {HiddenName, FinalName, SpoolName, OtherName}
 Kinds == {"none", "compareNamed", "copy", "compareHidden", "publish", "removeHidden", "removeSpool"}
 Phases == {"idle", "inspect", "inspectTaken", "preclean", "copy", "verify", "discard", "publish", "retention", "terminal"}
-Reasons == {"none", "folderGone", "folderFull", "nameConflict", "differentCopies"}
-Replies == {"none", "ok", "absent", "same", "different", "taken", "folderGone", "folderFull", "removeFailed"}
+LegacyReasons == {"none", "folderGone", "folderFull", "nameConflict", "differentCopies"}
+Reasons == LegacyReasons \cup {"nameFreed", "copyGone", "folderRefused"}
+LegacyReplies == {"none", "ok", "absent", "same", "different", "taken", "folderGone", "folderFull", "removeFailed"}
+Replies == LegacyReplies \cup {"copyGone", "folderRefused"}
 NoRequest == [kind |-> "none", target |-> HiddenName, token |-> <<0, 0, "idle", 0>>]
 Request(kind, target, stage) ==
     [kind |-> kind, target |-> target, token |-> <<attempt, round, stage, cleanupTry>>]
@@ -33,6 +37,86 @@ Requests ==
      token : (0..MaxAttempts) \X (0..MaxDifferences) \X Phases \X (0..MaxCleanupAttempts)]
 Terminal == outcome \in {"handedOver", "failed"}
 FolderMutation(r) == r.kind \in {"copy", "publish", "removeHidden"}
+
+\* Legacy numeric tables are inputs inherited from v0.1.0, not assignments
+\* chosen by this amendment; the bounds provide representative tables only.
+LegacyReasonCodes ==
+    [none |-> OldReasonNone,
+     folderGone |-> OldReasonFolderGone,
+     folderFull |-> OldReasonFolderFull,
+     nameConflict |-> OldReasonNameConflict,
+     differentCopies |-> OldReasonDifferentCopies]
+
+LegacyReplyCodes ==
+    [none |-> OldReplyNone,
+     ok |-> OldReplyOk,
+     absent |-> OldReplyAbsent,
+     same |-> OldReplySame,
+     different |-> OldReplyDifferent,
+     taken |-> OldReplyTaken,
+     folderGone |-> OldReplyFolderGone,
+     folderFull |-> OldReplyFolderFull,
+     removeFailed |-> OldReplyRemoveFailed]
+
+LargestNumber(table) ==
+    CHOOSE n \in {table[k] : k \in DOMAIN table} :
+        \A k \in DOMAIN table : table[k] <= n
+
+ReasonNumbers ==
+    [r \in Reasons |-> IF r \in LegacyReasons THEN LegacyReasonCodes[r]
+                       ELSE LargestNumber(LegacyReasonCodes) +
+                            CASE r = "nameFreed" -> 1
+                                 [] r = "copyGone" -> 2
+                                 [] r = "folderRefused" -> 3]
+
+ReplyNumbers ==
+    [r \in Replies |-> IF r \in LegacyReplies THEN LegacyReplyCodes[r]
+                       ELSE LargestNumber(LegacyReplyCodes) +
+                            IF r = "copyGone" THEN 1 ELSE 2]
+
+PersistedNumbersCompatible ==
+    /\ \A r \in LegacyReasons : ReasonNumbers[r] = LegacyReasonCodes[r]
+    /\ \A r \in LegacyReplies : ReplyNumbers[r] = LegacyReplyCodes[r]
+    /\ \A r \in Reasons \ LegacyReasons :
+           ReasonNumbers[r] > LargestNumber(LegacyReasonCodes)
+    /\ \A r \in Replies \ LegacyReplies :
+           ReplyNumbers[r] > LargestNumber(LegacyReplyCodes)
+    /\ \A r, s \in Reasons : r # s => ReasonNumbers[r] # ReasonNumbers[s]
+    /\ \A r, s \in Replies : r # s => ReplyNumbers[r] # ReplyNumbers[s]
+
+FolderKinds == {"compareNamed", "copy", "compareHidden", "publish", "removeHidden"}
+
+\* execution and reply retain the last completed answer until Issue replaces
+\* them; caller = "idle" distinguishes a handled answer from a pending one.
+\* The attempt token excludes evidence from an earlier failed attempt.
+ObservedFailureReason ==
+    CASE execution.kind = "compareNamed" /\ execution.token[3] = "inspectTaken" /\ reply = "absent" -> "nameFreed"
+         [] execution.kind = "publish" /\ reply = "copyGone" -> "copyGone"
+         [] execution.kind \in FolderKinds /\ reply = "folderRefused" -> "folderRefused"
+         [] OTHER -> "none"
+
+NewFailuresEndAttempt ==
+    (caller = "idle" /\ execution # NoRequest /\ execution.token[1] = attempt
+     /\ ObservedFailureReason # "none") =>
+        /\ outcome = "failed" /\ phase = "terminal" /\ reason = ObservedFailureReason
+        /\ spool /\ intent = NoRequest /\ wire = NoRequest
+
+HiddenComparisonReply(content) == IF content = "same" THEN "same" ELSE "different"
+
+HiddenComparisonAnswers ==
+    /\ HiddenComparisonReply("absent") = "different"
+    /\ execution.kind = "compareHidden" =>
+        reply \in {"same", "different", "folderGone", "folderFull", "folderRefused"}
+
+RetryClearsVerification ==
+    (outcome = "active" /\ execution # NoRequest /\ execution.token[1] < attempt) =>
+        /\ ~hiddenVerified /\ phase \in {"preclean", "inspect"}
+        /\ hidden # "absent" => phase = "preclean"
+
+OnlyOwnedComparisons ==
+    \A r \in {intent, wire} :
+        /\ r.kind = "compareNamed" => r.target = FinalName
+        /\ r.kind = "compareHidden" => r.target = HiddenName
 
 \* The ratified contract is about requests and durable evidence, not disk code.
 PublicationIsVerified ==
@@ -86,6 +170,8 @@ CleanupCannotUndoDelivery == cleanup # "dormant" => outcome = "handedOver"
 
 TypeOK ==
     /\ Recording # OtherRecording
+    /\ LegacyReasonCodes \in [LegacyReasons -> Nat]
+    /\ LegacyReplyCodes \in [LegacyReplies -> Nat]
     /\ MaxAttempts \in Nat \ {0} /\ MaxDifferences \in Nat \ {0} /\ MaxCleanupAttempts \in Nat \ {0}
     /\ outcome \in {"notStarted", "active", "handedOver", "failed"}
     /\ phase \in Phases /\ reason \in Reasons
@@ -115,6 +201,27 @@ RetainingOriginal == outcome = "handedOver" /\ spool /\ ~keepElapsed
 OriginalRemoved == outcome = "handedOver" /\ cleanup = "done" /\ ~spool
 CleanupFailed == outcome = "handedOver" /\ cleanup = "failed" /\ spool
 CleanupRetried == outcome = "handedOver" /\ cleanup = "done" /\ cleanupTry > 1
+
+NameFreedFailure == outcome = "failed" /\ reason = "nameFreed" /\ spool
+CopyGoneFailure == outcome = "failed" /\ reason = "copyGone" /\ spool
+FolderRefusedFailure == outcome = "failed" /\ reason = "folderRefused" /\ spool
+FolderRefusedAtPublication ==
+    /\ outcome = "failed" /\ phase = "terminal" /\ reason = "folderRefused" /\ spool
+    /\ caller = "idle" /\ intent = NoRequest /\ wire = NoRequest
+    /\ execution.kind = "publish" /\ execution.token[1] = attempt /\ execution.token[3] = "publish"
+    /\ reply = "folderRefused" /\ hiddenVerified /\ hidden = "same"
+    /\ named = "absent" /\ publications = 0
+MissingHiddenDiffers ==
+    caller = "done" /\ execution.kind = "compareHidden" /\ hidden = "absent" /\ reply = "different"
+RetryAfterNameFreed ==
+    outcome = "active" /\ attempt > execution.token[1] /\ ObservedFailureReason = "nameFreed"
+    /\ phase = "preclean" /\ hidden # "absent" /\ ~hiddenVerified
+RetryAfterCopyGone ==
+    outcome = "active" /\ attempt > execution.token[1] /\ ObservedFailureReason = "copyGone"
+    /\ phase = "inspect" /\ ~hiddenVerified
+RetryAfterFolderRefusal ==
+    outcome = "active" /\ attempt > execution.token[1] /\ ObservedFailureReason = "folderRefused"
+    /\ phase = "preclean" /\ hidden # "absent" /\ ~hiddenVerified
 
 \* No fairness is imposed on the caller or the passage of retention time.
 \* A caller that never resumes or never supplies an outstanding result has
@@ -164,10 +271,10 @@ Issue ==
                      [] phase = "retention" -> Request("removeSpool", SpoolName, phase)
        IN intent' = r /\ wire' = r
     /\ UNCHANGED <<outcome, phase, reason, attempt, round, differences, cleanup, cleanupReason,
-                   cleanupTry, caller, reply, hidden, named, foreignContent, initialNamed,
+                   cleanupTry, caller, hidden, named, foreignContent, initialNamed,
                    hiddenVerified, namedVerified, publicationVerified, publications, copies,
                    activeCopies, spool, keepElapsed, running, replayed>>
-    /\ UNCHANGED execution
+    /\ execution' = NoRequest /\ reply' = "none"
 
 Resend ==
     /\ running /\ intent # NoRequest /\ wire = NoRequest
@@ -192,7 +299,7 @@ BeginCopy ==
 
 FinishCopy(result, content) ==
     /\ caller = "busy"
-    /\ result \in {"ok", "folderGone", "folderFull"}
+    /\ result \in {"ok", "folderGone", "folderFull", "folderRefused"}
     /\ content \in IF result = "ok" THEN {"same", "different"} ELSE {"partial"}
     /\ reply' = result /\ hidden' = content
     /\ caller' = "done" /\ activeCopies' = 0
@@ -205,10 +312,13 @@ FinishCopy(result, content) ==
 ExecuteOther(r) ==
     /\ wire # NoRequest /\ wire.kind # "copy" /\ caller = "idle"
     /\ caller' = "done"
-    /\ r \in CASE wire.kind = "compareNamed" -> {named, "folderGone", "folderFull"}
-                     [] wire.kind = "compareHidden" -> {hidden, "folderGone", "folderFull"}
-                     [] wire.kind = "publish" -> {IF named = "absent" THEN "ok" ELSE "taken", "folderGone", "folderFull"}
-                     [] wire.kind = "removeHidden" -> {"ok", "folderGone", "folderFull"}
+    /\ r \in CASE wire.kind = "compareNamed" -> {named, "folderGone", "folderFull", "folderRefused"}
+                     [] wire.kind = "compareHidden" -> {HiddenComparisonReply(hidden), "folderGone", "folderFull", "folderRefused"}
+                     [] wire.kind = "publish" -> {"folderGone", "folderFull", "folderRefused"}
+                         \cup (IF hidden = "absent" THEN {"copyGone"} ELSE {})
+                         \cup (IF named # "absent" THEN {"taken"} ELSE {})
+                         \cup (IF hidden # "absent" /\ named = "absent" THEN {"ok"} ELSE {})
+                     [] wire.kind = "removeHidden" -> {"ok", "folderGone", "folderFull", "folderRefused"}
                      [] wire.kind = "removeSpool" -> {"ok", "removeFailed"}
     /\ reply' = r
     /\ hidden' = IF r = "ok" /\ wire.kind \in {"publish", "removeHidden"} THEN "absent" ELSE hidden
@@ -223,15 +333,16 @@ ExecuteOther(r) ==
 
 Consume ==
     /\ running /\ intent # NoRequest /\ wire = intent /\ caller = "done"
-    /\ intent' = NoRequest /\ wire' = NoRequest /\ caller' = "idle" /\ reply' = "none"
-    /\ LET failed == reply \in {"folderGone", "folderFull"}
+    /\ intent' = NoRequest /\ wire' = NoRequest /\ caller' = "idle"
+    /\ LET failed == reply \in {"folderGone", "folderFull"} \/ ObservedFailureReason # "none"
            success == (phase \in {"inspect", "inspectTaken"} /\ reply = "same") \/ (phase = "publish" /\ reply = "ok")
            conflict == phase \in {"inspect", "inspectTaken"} /\ reply = "different"
            exhausted == phase = "discard" /\ reply = "ok" /\ differences = MaxDifferences
        IN /\ outcome' = IF phase = "retention" THEN outcome
                          ELSE IF failed \/ conflict \/ exhausted THEN "failed"
                          ELSE IF success THEN "handedOver" ELSE outcome
-          /\ reason' = IF failed THEN reply ELSE IF conflict THEN "nameConflict"
+          /\ reason' = IF ObservedFailureReason # "none" THEN ObservedFailureReason
+                        ELSE IF failed THEN reply ELSE IF conflict THEN "nameConflict"
                         ELSE IF exhausted THEN "differentCopies" ELSE reason
           /\ phase' = IF failed \/ conflict \/ exhausted \/ success \/ phase = "retention" THEN "terminal"
                        ELSE CASE phase = "inspect" -> "copy"
@@ -252,7 +363,7 @@ Consume ==
           /\ cleanupReason' = IF phase = "retention" /\ reply = "removeFailed" THEN "removeFailed" ELSE cleanupReason
     /\ UNCHANGED <<attempt, cleanupTry, hidden, named, foreignContent, initialNamed,
                    publicationVerified, publications, copies, activeCopies, spool, keepElapsed, running, replayed>>
-    /\ execution' = NoRequest
+    /\ UNCHANGED <<execution, reply>>
 
 BeginRetention ==
     /\ running /\ outcome = "handedOver" /\ cleanup = "waiting" /\ keepElapsed
@@ -282,6 +393,29 @@ NameAppears(content) ==
                    namedVerified, publicationVerified, publications, copies, activeCopies,
                    spool, keepElapsed, running, replayed>>
     /\ UNCHANGED execution
+
+\* Interference before the taken-name comparison, including while copying.
+\* A cached positive comparison is already delivery evidence: removal after
+\* that observation or after publication is outside this amendment's races.
+NameFreed ==
+    /\ outcome = "active" /\ publications = 0 /\ foreignContent # "absent"
+    /\ phase \in {"copy", "verify", "discard", "publish", "inspectTaken"}
+    /\ ~(caller = "done" /\ execution.kind = "compareNamed" /\ reply = "same")
+    /\ named' = "absent" /\ foreignContent' = "absent"
+    /\ UNCHANGED <<outcome, phase, reason, attempt, round, differences, cleanup, cleanupReason,
+                   cleanupTry, intent, wire, caller, reply, execution, hidden, initialNamed,
+                   hiddenVerified, namedVerified, publicationVerified, publications, copies,
+                   activeCopies, spool, keepElapsed, running, replayed>>
+
+\* Removal of a completed hidden copy does not erase historical verification;
+\* a later publication must report copyGone instead of claiming success.
+HiddenRemoved ==
+    /\ outcome = "active" /\ publications = 0 /\ hidden # "absent" /\ caller # "busy"
+    /\ hidden' = "absent"
+    /\ UNCHANGED <<outcome, phase, reason, attempt, round, differences, cleanup, cleanupReason,
+                   cleanupTry, intent, wire, caller, reply, execution, named, foreignContent,
+                   initialNamed, hiddenVerified, namedVerified, publicationVerified, publications,
+                   copies, activeCopies, spool, keepElapsed, running, replayed>>
 
 RetentionElapsed ==
     /\ ~keepElapsed /\ keepElapsed' = TRUE
@@ -327,12 +461,76 @@ InitialFile(content) ==
                    publications, copies, activeCopies, spool, keepElapsed, running, replayed>>
 
 Next == Start \/ RetryDelivery \/ Issue \/ Resend \/ Consume \/ BeginRetention \/ BeginCopy
-        \/ (\E result \in {"ok", "folderGone", "folderFull"}, content \in {"same", "different", "partial"} : FinishCopy(result, content))
+        \/ (\E result \in {"ok", "folderGone", "folderFull", "folderRefused"}, content \in {"same", "different", "partial"} : FinishCopy(result, content))
         \/ (\E r \in Replies : ExecuteOther(r))
         \/ RetryCleanup
         \/ (\E content \in {"same", "different"} : NameAppears(content))
         \/ (\E content \in {"same", "different"} : InitialFile(content))
+        \/ NameFreed \/ HiddenRemoved
         \/ RetentionElapsed \/ Crash \/ Resume \/ Wait
+
+\* Reported v0.1.0 gaps: reject the truthful answer and leave its saved
+\* request outstanding; only the caller bookkeeping returns to idle.
+IgnoreFreedName ==
+    /\ running /\ caller = "done" /\ wire = intent
+    /\ execution.kind = "compareNamed" /\ execution.token[3] = "inspectTaken" /\ reply = "absent"
+    /\ caller' = "idle"
+    /\ UNCHANGED <<outcome, phase, reason, attempt, round, differences, cleanup, cleanupReason,
+                   cleanupTry, intent, wire, reply, execution, hidden, named, foreignContent,
+                   initialNamed, hiddenVerified, namedVerified, publicationVerified, publications,
+                   copies, activeCopies, spool, keepElapsed, running, replayed>>
+
+RejectCopyGone ==
+    /\ running /\ caller = "done" /\ wire = intent
+    /\ execution.kind = "publish" /\ reply = "copyGone"
+    /\ caller' = "idle"
+    /\ UNCHANGED <<outcome, phase, reason, attempt, round, differences, cleanup, cleanupReason,
+                   cleanupTry, intent, wire, reply, execution, hidden, named, foreignContent,
+                   initialNamed, hiddenVerified, namedVerified, publicationVerified, publications,
+                   copies, activeCopies, spool, keepElapsed, running, replayed>>
+
+RejectFolderRefusal ==
+    /\ running /\ caller = "done" /\ wire = intent
+    /\ execution.kind = "publish" /\ reply = "folderRefused"
+    /\ caller' = "idle"
+    /\ UNCHANGED <<outcome, phase, reason, attempt, round, differences, cleanup, cleanupReason,
+                   cleanupTry, intent, wire, reply, execution, hidden, named, foreignContent,
+                   initialNamed, hiddenVerified, namedVerified, publicationVerified, publications,
+                   copies, activeCopies, spool, keepElapsed, running, replayed>>
+
+\* A plausible unsafe response treats an absent taken name as a verified
+\* match, falsely recording delivery and allowing later spool removal.
+FreedNameAsSame ==
+    /\ running /\ outcome = "active" /\ phase = "inspectTaken"
+    /\ caller = "done" /\ intent # NoRequest /\ wire = intent
+    /\ execution.kind = "compareNamed" /\ execution.token[3] = "inspectTaken" /\ reply = "absent"
+    /\ named = "absent"
+    /\ caller' = "idle" /\ intent' = NoRequest /\ wire' = NoRequest
+    /\ outcome' = "handedOver" /\ phase' = "terminal"
+    /\ namedVerified' = TRUE /\ cleanup' = "waiting"
+    /\ UNCHANGED <<reason, attempt, round, differences, cleanupReason,
+                   cleanupTry, reply, execution, hidden, named, foreignContent,
+                   initialNamed, hiddenVerified, publicationVerified, publications,
+                   copies, activeCopies, spool, keepElapsed, running, replayed>>
+
+\* A plausible misclassification must not disguise a freed name as conflict.
+FreedNameAsConflict ==
+    /\ running /\ caller = "done" /\ wire = intent
+    /\ execution.kind = "compareNamed" /\ execution.token[3] = "inspectTaken" /\ reply = "absent"
+    /\ caller' = "idle" /\ intent' = NoRequest /\ wire' = NoRequest
+    /\ outcome' = "failed" /\ phase' = "terminal" /\ reason' = "nameConflict"
+    /\ UNCHANGED <<attempt, round, differences, cleanup, cleanupReason,
+                   cleanupTry, reply, execution, hidden, named, foreignContent,
+                   initialNamed, hiddenVerified, namedVerified, publicationVerified, publications,
+                   copies, activeCopies, spool, keepElapsed, running, replayed>>
+
+MissingHiddenAsAbsent ==
+    /\ wire.kind = "compareHidden" /\ caller = "idle" /\ hidden = "absent"
+    /\ caller' = "done" /\ execution' = wire /\ reply' = "absent"
+    /\ UNCHANGED <<outcome, phase, reason, attempt, round, differences, cleanup, cleanupReason,
+                   cleanupTry, intent, wire, hidden, named, foreignContent,
+                   initialNamed, hiddenVerified, namedVerified, publicationVerified, publications,
+                   copies, activeCopies, spool, keepElapsed, running, replayed>>
 
 \* Mutation tests emit the unsafe request, before any file effect is needed.
 PublishUnchecked ==
