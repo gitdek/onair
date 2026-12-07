@@ -112,6 +112,19 @@ func waitFor(t *testing.T, what string, done func() bool) {
 	}
 }
 
+// waitForPanel waits until the panel shows what ok accepts, and says what
+// it showed last when it doesn't within 5s.
+func waitForPanel(t *testing.T, screen *fakeScreen, what string, ok func(Panel) bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for p := screen.last(); !ok(p); p = screen.last() {
+		if time.Now().After(deadline) {
+			t.Fatalf("waited 5s for %s; the panel shows %+v", what, p)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
 // say keeps something new being said, until stop is closed.
 func say(c *Controller, stop chan struct{}) {
 	go func() {
@@ -138,9 +151,11 @@ func TestTheControllerAsksAndShowsWhatTheCallConnectsTo(t *testing.T) {
 	c.Capturing("display-2", true)
 	c.Recording(true)
 	waitFor(t, "listening", func() bool { _, l := screen.said(); return len(l) == 1 && l[0] })
-	if p := screen.last(); !p.Visible || p.Display != "display-2" || p.Status != "Listening…" {
-		t.Fatalf("a recording with Live Context on shows %+v", p)
-	}
+	// The controller starts listening and then shows the panel, so the panel
+	// is waited for too.
+	waitForPanel(t, screen, "a recording with Live Context on to show it is listening", func(p Panel) bool {
+		return p.Visible && p.Display == "display-2" && p.Status == "Listening…"
+	})
 	c.Heard(Heard{Speaker: Person, Text: "the launch date", From: time.Now(), To: time.Now()})
 	c.Heard(Heard{Speaker: Others, Text: "and the price", From: time.Now(), To: time.Now()})
 	waitFor(t, "a link", func() bool { return len(screen.last().Links) == 1 })
@@ -157,9 +172,9 @@ func TestTheControllerAsksAndShowsWhatTheCallConnectsTo(t *testing.T) {
 	}
 	c.Recording(false)
 	waitFor(t, "listening to stop", func() bool { _, l := screen.said(); return len(l) == 2 && !l[1] })
-	if p := screen.last(); !p.Visible || len(p.Links) != 1 || !strings.HasPrefix(p.Status, "The recording stopped.") {
-		t.Fatalf("after the recording the panel shows %+v", p)
-	}
+	waitForPanel(t, screen, "the panel to say the recording stopped, keeping its link", func(p Panel) bool {
+		return p.Visible && len(p.Links) == 1 && strings.HasPrefix(p.Status, "The recording stopped.")
+	})
 	c.Enabled(false)
 	waitFor(t, "the panel to hide", func() bool { return !screen.last().Visible })
 }

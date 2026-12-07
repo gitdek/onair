@@ -13,9 +13,11 @@ jobs:
   gate:
     # The check the factory merges its pull requests on. invariant init
     # wrote this workflow, and it runs Invariant's gate, pinned to one commit.
+    # It has an hour: verifying the four cores, one after another, came to
+    # 28 minutes on 7 December 2026, and the 30 that init gives cut it off.
     name: invariant/gate
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
