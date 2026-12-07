@@ -32,9 +32,9 @@ func (f *fixture) picks() string {
 // recording is the directory in the spool of the fixture's only recording.
 func (f *fixture) recording() string {
 	f.t.Helper()
-	dirs, err := os.ReadDir(f.spool)
-	if err != nil || len(dirs) != 1 {
-		f.t.Fatalf("the spool holds %v, %v", dirs, err)
+	dirs := recordingDirs(f.t, f.spool)
+	if len(dirs) != 1 {
+		f.t.Fatalf("the spool holds %v", dirs)
 	}
 	return filepath.Join(f.spool, dirs[0].Name())
 }
@@ -90,7 +90,7 @@ func TestRecordingsGoToThePickedFolder(t *testing.T) {
 		t.Fatalf("On the Record's folder holds %v", names)
 	}
 	path := filepath.Join(folder, names[0])
-	if got, _ := os.ReadFile(path); string(got) != "OPEN|one|" {
+	if got, _ := os.ReadFile(path); string(got) != fixtureMovie("one|") {
 		t.Fatalf("the recording holds %q", got)
 	}
 	if s := f.edge.latest(); s.last != path || s.note != "Handed “"+names[0]+"” to “On the Record”." {
@@ -154,7 +154,7 @@ func TestAFailedHandOverIsSaidAndTriedAgain(t *testing.T) {
 	if len(f.edge.revealed) != 1 || f.edge.revealed[0] != own {
 		t.Fatalf("revealed %v", f.edge.revealed)
 	}
-	if got, _ := os.ReadFile(own); string(got) != "OPEN|one|" {
+	if got, _ := os.ReadFile(own); string(got) != fixtureMovie("one|") {
 		t.Fatalf("On Air's own copy holds %q", got)
 	}
 	if _, err := os.Stat(folder); !os.IsNotExist(err) {
@@ -178,7 +178,7 @@ func TestAFailedHandOverIsSaidAndTriedAgain(t *testing.T) {
 	}
 	f.app.FolderChosen(folder)
 	f.idle(f.app)
-	if got, _ := os.ReadFile(filepath.Join(folder, first)); string(got) != "OPEN|one|" {
+	if got, _ := os.ReadFile(filepath.Join(folder, first)); string(got) != fixtureMovie("one|") {
 		t.Fatalf("the recording holds %q", got)
 	}
 	if s := f.edge.latest(); s.note != "Handed “"+first+"” to “On the Record”." {
@@ -225,7 +225,7 @@ func TestAFolderInOnAirsSpoolIsRefused(t *testing.T) {
 	f.app.Tidy()
 	f.idle(f.app)
 	f.app = f.launch()
-	if got, _ := os.ReadFile(own); string(got) != "OPEN|one|" {
+	if got, _ := os.ReadFile(own); string(got) != fixtureMovie("one|") {
 		t.Fatalf("On Air's own copy holds %q", got)
 	}
 }
@@ -262,10 +262,10 @@ func TestARecoveredRecordingIsHandedOver(t *testing.T) {
 	f.record(f.app, "one|", "two|")
 	f.app = f.launch()
 	names := list(t, folder)
-	if len(names) != 1 || names[0] != "2026-11-13 18.30.01 On Air (recovered).mp4" {
+	if len(names) != 1 || names[0] != "2026-11-13 18.30.01 On Air.mp4" {
 		t.Fatalf("On the Record's folder holds %v", names)
 	}
-	if got, _ := os.ReadFile(filepath.Join(folder, names[0])); string(got) != "OPEN|one|two|" {
+	if got, _ := os.ReadFile(filepath.Join(folder, names[0])); string(got) != fixtureMovie("one|", "two|") {
 		t.Fatalf("the recording holds %q", got)
 	}
 	if s := f.edge.latest(); s.last != filepath.Join(folder, names[0]) ||
@@ -301,7 +301,7 @@ func TestAHandOverThatStoppedIsCarriedOnAtTheNextLaunch(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.app = f.launch()
-	if got, _ := os.ReadFile(filepath.Join(folder, first)); string(got) != "OPEN|one|" {
+	if got, _ := os.ReadFile(filepath.Join(folder, first)); string(got) != fixtureMovie("one|") {
 		t.Fatalf("the recording holds %q", got)
 	}
 	if names := list(t, folder); len(names) != 1 {
@@ -352,11 +352,11 @@ func TestOnAirsOwnCopyGoesThreeDaysAfterTheHandOver(t *testing.T) {
 	if _, err := os.Stat(own); !os.IsNotExist(err) {
 		t.Fatalf("On Air's own copy is still there: %v", err)
 	}
-	if got, _ := os.ReadFile(filepath.Join(folder, first)); string(got) != "OPEN|one|" {
+	if got, _ := os.ReadFile(filepath.Join(folder, first)); string(got) != fixtureMovie("one|") {
 		t.Fatalf("the recording holds %q", got)
 	}
-	if got, _ := os.ReadFile(filepath.Join(rec, "piece-000001.mp4")); string(got) != "OPEN|one|" {
-		t.Fatalf("the piece holds %q", got)
+	if _, err := os.Stat(filepath.Join(rec, "piece-000001.mp4")); !os.IsNotExist(err) {
+		t.Fatalf("the eligible piece remains: %v", err)
 	}
 	if s := f.edge.latest(); s.last != shown.last || s.note != shown.note {
 		t.Fatalf("removing On Air's own copy changed the menu: %+v", s)
@@ -373,7 +373,7 @@ func TestOnAirsOwnCopyGoesThreeDaysAfterTheHandOver(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(g.recording(), first)); !os.IsNotExist(err) {
 		t.Fatalf("On Air's own copy is still there: %v", err)
 	}
-	if got, _ := os.ReadFile(filepath.Join(g.out, first)); string(got) != "OPEN|one|" {
+	if got, _ := os.ReadFile(filepath.Join(g.out, first)); string(got) != fixtureMovie("one|") {
 		t.Fatalf("the recording holds %q", got)
 	}
 }
@@ -386,10 +386,10 @@ func TestARecordingFromBeforeHandOversIsLeftAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := r.PutOpening([]byte("OPEN|")); err != nil {
+	if err := r.PutOpening(fixtureOpening()); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.PutPiece(1, []byte("old|")); err != nil {
+	if err := r.PutPiece(1, fixtureMedia("old|")); err != nil {
 		t.Fatal(err)
 	}
 	joined, err := r.Join(filepath.Join(f.out, "2026-11-12 09.00.00 On Air.mp4"))
@@ -404,7 +404,7 @@ func TestARecordingFromBeforeHandOversIsLeftAlone(t *testing.T) {
 	f.app = f.launch()
 	f.app.Tidy()
 	f.idle(f.app)
-	if got, _ := os.ReadFile(joined.Path); string(got) != "OPEN|old|" {
+	if got, _ := os.ReadFile(joined.Path); string(got) != fixtureMovie("old|") {
 		t.Fatalf("the recording holds %q", got)
 	}
 	if names := list(t, r.Dir); len(names) != 3 {
@@ -433,7 +433,7 @@ func TestQuitHandsTheRecordingOverFirst(t *testing.T) {
 	if starts, _, quits := f.edge.counts(); starts != 1 || quits != 1 {
 		t.Fatalf("%d starts, %d quits", starts, quits)
 	}
-	if got, _ := os.ReadFile(filepath.Join(folder, first)); string(got) != "OPEN|one|" {
+	if got, _ := os.ReadFile(filepath.Join(folder, first)); string(got) != fixtureMovie("one|") {
 		t.Fatalf("the recording holds %q", got)
 	}
 	// Once the recording is joined, a Start while it is handed over before

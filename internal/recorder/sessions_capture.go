@@ -13,6 +13,10 @@ import (
 // Start accepts through the core, then saves identity, selection and creation
 // intent together before making the pieces record or invoking either edge.
 func (d *SessionDriver) Start(c Config) (int, error) {
+	return d.start(c, "")
+}
+
+func (d *SessionDriver) start(c Config, context string) (int, error) {
 	at := d.opts.Now()
 	d.mu.Lock()
 	if err := d.failed(); err != nil {
@@ -36,7 +40,10 @@ func (d *SessionDriver) Start(c Config) (int, error) {
 		}
 		return 0, errors.Join(errors.New("On Air is already recording"), err)
 	}
-	name := fmt.Sprintf("%s-%06d", at.Format("2006-01-02 15.04.05"), id)
+	name := at.Format("2006-01-02 15.04.05")
+	if !d.integrated {
+		name = fmt.Sprintf("%s-%06d", name, id)
+	}
 	dir := filepath.Join(d.root, name)
 	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
 		d.mu.Unlock()
@@ -50,6 +57,7 @@ func (d *SessionDriver) Start(c Config) (int, error) {
 		return 0, errors.New("the session core refused Start")
 	}
 	d.kept.NextID++
+	d.kept.Contexts[id] = context
 	d.kept.Directories[id], d.kept.Selections[id], d.kept.Creating[id] = dir, c, true
 	d.preflight, d.preflightSent = d.opts.Preflight != nil, false
 	d.captureReady, d.captureSent, d.stopSent = false, false, false
@@ -207,7 +215,11 @@ func (d *SessionDriver) stop(id int, reason string, quit bool) error {
 		return err
 	}
 	if menu.Kind == session.AutomaticStopMenu {
-		if err := d.display(SessionNotice{ID: menu.ID, Kind: "automatic-stop", Text: reason}); err != nil {
+		words := reason
+		if d.integrated && reason == "Recording stopped by itself: the window being recorded closed." {
+			words = "Finishing…"
+		}
+		if err := d.display(SessionNotice{ID: menu.ID, Kind: "automatic-stop", Text: words}); err != nil {
 			return err
 		}
 	}
@@ -296,7 +308,11 @@ func (d *SessionDriver) Segment(t SessionToken, opening bool, data []byte) error
 	err = d.piecesError(h, err)
 	h.mu.Unlock()
 	if err != nil && d.failed() == nil {
-		return errors.Join(err, d.Stop(t.ID, err.Error()))
+		reason := err.Error()
+		if d.integrated {
+			reason = "Recording stopped, because a piece couldn't be written: " + reason
+		}
+		return errors.Join(err, d.Stop(t.ID, reason))
 	}
 	return err
 }
@@ -305,4 +321,32 @@ func (d *SessionDriver) addReason(id int, words string) {
 	if words != "" {
 		d.kept.Reasons[id] = join(d.kept.Reasons[id], words)
 	}
+}
+
+// configure keeps capture preparation in the accepted request. A fallback is
+// not a session restart, and a latched Stop makes a fallback ineligible.
+func (d *SessionDriver) configure(t SessionToken, c Config, context string, again bool) error {
+	d.mu.Lock()
+	if err := d.failed(); err != nil {
+		d.mu.Unlock()
+		return err
+	}
+	if !d.owns(t) {
+		d.mu.Unlock()
+		return nil
+	}
+	if again && (d.core.Records[t.ID-1].Stopped || d.core.Control.Capture.Mode != session.StartMode) {
+		d.mu.Unlock()
+		return nil
+	}
+	d.kept.Selections[t.ID], d.kept.Contexts[t.ID] = c, context
+	err := d.save()
+	d.mu.Unlock()
+	if err == nil && again {
+		return d.effect("capture-start", func() error {
+			d.opts.Capture(t, session.StartMode, c)
+			return nil
+		})
+	}
+	return err
 }

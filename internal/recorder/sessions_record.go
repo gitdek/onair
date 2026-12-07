@@ -24,6 +24,8 @@ type sessionRecord struct {
 	Selections  map[int]Config         `json:"selections"`
 	Reasons     map[int]string         `json:"reasons"`
 	Ends        map[int]SessionNotice  `json:"ends"`
+	Contexts    map[int]string         `json:"contexts,omitempty"`
+	Imports     map[int]string         `json:"imports,omitempty"`
 	Creating    map[int]bool           `json:"creating,omitempty"`
 }
 
@@ -132,6 +134,16 @@ func (d *SessionDriver) validateSession() error {
 			return bad
 		}
 	}
+	for id, name := range k.Imports {
+		if k.Records[id].Phase == session.Absent || k.Records[id].Phase == session.EndedPhase || !validSessionJoinedName(name) {
+			return bad
+		}
+	}
+	for id := range k.Contexts {
+		if k.Records[id].Phase == session.Absent {
+			return bad
+		}
+	}
 	for id, creating := range k.Creating {
 		if !creating || k.Records[id].Phase == session.Absent || k.Records[id].Phase == session.EndedPhase {
 			return bad
@@ -216,6 +228,8 @@ func (d *SessionDriver) save() (err error) {
 	k.Reasons = sessionMetadata(k.Reasons, k.Records)
 	k.Ends = sessionMetadata(k.Ends, k.Records)
 	k.Creating = sessionMetadata(k.Creating, k.Records)
+	k.Contexts = sessionMetadata(k.Contexts, k.Records)
+	k.Imports = sessionMetadata(k.Imports, k.Records)
 	data, err := json.Marshal(k)
 	if err != nil {
 		return err

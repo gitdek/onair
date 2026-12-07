@@ -1,6 +1,9 @@
 package recorder
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -130,23 +133,28 @@ func withMicrophone(t *testing.T) *fixture {
 
 // newApp is a fresh process over the same directories.
 func (f *fixture) newApp() *App {
-	return New(f.edge, f.config, f.spool, f.out, f.settings, func() time.Time { f.at = f.at.Add(time.Second); return f.at })
+	app := New(f.edge, f.config, f.spool, f.out, f.settings, func() time.Time { f.at = f.at.Add(time.Second); return f.at })
+	// Launch maintenance may outlive a test's last capture assertion. Drain
+	// each App before TempDir removes files its worker still owns.
+	f.t.Cleanup(func() { f.idle(app) })
+	return app
 }
 
 // idle waits for the join that follows a recording's end, and for the
 // hand-overs under way.
 func (f *fixture) idle(app *App) {
 	f.t.Helper()
-	for i := 0; i < 10000; i++ {
-		app.mu.Lock()
-		done := app.state == idle && app.handing == 0
-		app.mu.Unlock()
-		if done {
-			return
-		}
-		time.Sleep(time.Millisecond)
+	app.mu.Lock()
+	d := app.sessions
+	app.mu.Unlock()
+	if d == nil {
+		return
 	}
-	f.t.Fatal("the app never came back to idle")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := d.Wait(ctx); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 // launch is a fresh process over the same directories, launched, once
@@ -183,9 +191,9 @@ func (f *fixture) record(app *App, media ...string) {
 	f.t.Helper()
 	app.Menu(Start)
 	app.Event(Started, "")
-	app.Segment(true, []byte("OPEN|"))
+	app.Segment(true, fixtureOpening())
 	for _, m := range media {
-		app.Segment(false, []byte(m))
+		app.Segment(false, fixtureMedia(m))
 	}
 }
 
@@ -203,15 +211,15 @@ func TestARecordingIsJoinedWhenItStops(t *testing.T) {
 	if s := f.edge.latest(); !s.recording || s.note != "" {
 		t.Fatalf("while recording the dot shows %+v", s)
 	}
-	f.app.Segment(true, []byte("OPEN|"))
-	f.app.Segment(false, []byte("one|"))
-	f.app.Segment(false, []byte("two|"))
+	f.app.Segment(true, fixtureOpening())
+	f.app.Segment(false, fixtureMedia("one|"))
+	f.app.Segment(false, fixtureMedia("two|"))
 	f.app.Menu(Stop)
 	if _, stops, _ := f.edge.counts(); stops != 1 {
 		t.Fatalf("stop was asked %d times", stops)
 	}
 	// The writer hands its last segment over before it says it finished.
-	f.app.Segment(false, []byte("three|"))
+	f.app.Segment(false, fixtureMedia("three|"))
 	f.app.Event(Finished, "")
 	f.idle(f.app)
 	names := f.files()
@@ -219,7 +227,7 @@ func TestARecordingIsJoinedWhenItStops(t *testing.T) {
 		t.Fatalf("recordings: %v", names)
 	}
 	path := filepath.Join(f.out, names[0])
-	if got, _ := os.ReadFile(path); string(got) != "OPEN|one|two|three|" {
+	if got, _ := os.ReadFile(path); string(got) != fixtureMovie("one|", "two|", "three|") {
 		t.Fatalf("the recording holds %q", got)
 	}
 	if s := f.edge.latest(); s.recording || s.last != path || s.note != "Handed “2026-11-13 18.30.01 On Air.mp4” to “recordings”." {
@@ -248,7 +256,7 @@ func TestOneRecordingAtATime(t *testing.T) {
 	if s := f.edge.latest(); !s.recording || !strings.Contains(s.note, "already recording") {
 		t.Fatalf("a refused start shows %+v", s)
 	}
-	entries, _ := os.ReadDir(f.spool)
+	entries := recordingDirs(t, f.spool)
 	if len(entries) != 1 {
 		t.Fatalf("a refused start made a second recording: %v", entries)
 	}
@@ -266,7 +274,7 @@ func TestAKilledRecordingIsRecoveredAtTheNextLaunch(t *testing.T) {
 	f := newFixture(t)
 	f.record(f.app, "one|", "two|")
 	// Killed: no Stop, no Finished. A part of piece 3 never got its name.
-	dirs, _ := os.ReadDir(f.spool)
+	dirs := recordingDirs(t, f.spool)
 	rec := filepath.Join(f.spool, dirs[0].Name())
 	if err := os.WriteFile(filepath.Join(rec, ".piece-000003.mp4.part"), []byte("OPEN|thr"), 0o600); err != nil {
 		t.Fatal(err)
@@ -276,18 +284,21 @@ func TestAKilledRecordingIsRecoveredAtTheNextLaunch(t *testing.T) {
 	}
 	f.launch()
 	names := f.files()
-	if len(names) != 1 || names[0] != "2026-11-13 18.30.01 On Air (recovered).mp4" {
+	if len(names) != 1 || names[0] != "2026-11-13 18.30.01 On Air.mp4" {
 		t.Fatalf("recovered: %v", names)
 	}
 	path := filepath.Join(f.out, names[0])
-	if got, _ := os.ReadFile(path); string(got) != "OPEN|one|two|" {
+	if got, _ := os.ReadFile(path); string(got) != fixtureMovie("one|", "two|") {
 		t.Fatalf("the recovered recording holds %q", got)
 	}
 	// Handed over as any other recording is.
 	if s := f.edge.latest(); s.recording || s.last != path || s.note != f.handed("Recovered a recording that was cut short: 2 pieces, about 8s.") {
 		t.Fatalf("after recovery the dot shows %+v", s)
 	}
-	for name, want := range map[string]string{"piece-000001.mp4": "OPEN|one|", "piece-000002.mp4": "OPEN|two|", ".piece-000003.mp4.part": "OPEN|thr"} {
+	if _, err := os.Stat(filepath.Join(rec, ".piece-000003.mp4.part")); !os.IsNotExist(err) {
+		t.Fatal("recovery left an open hidden remnant")
+	}
+	for name, want := range map[string]string{"piece-000001.mp4": fixtureMovie("one|"), "piece-000002.mp4": fixtureMovie("two|")} {
 		if got, err := os.ReadFile(filepath.Join(rec, name)); err != nil || string(got) != want {
 			t.Fatalf("recovery changed %s: %q, %v", name, got, err)
 		}
@@ -316,11 +327,11 @@ func TestCaptureThatStopsByItselfKeepsWhatItRecorded(t *testing.T) {
 	g.app.Menu(Start)
 	g.app.Event(Failed, "On Air can't see the screen.")
 	g.idle(g.app)
-	if s := g.edge.latest(); s.recording || s.last != "" || s.note != "On Air can't see the screen." {
+	if s := g.edge.latest(); s.recording || s.last != "" || !strings.Contains(s.note, "Nothing was recorded") || !strings.Contains(s.note, "On Air can't see the screen.") {
 		t.Fatalf("a start that failed shows %+v", s)
 	}
-	if entries, _ := os.ReadDir(g.spool); len(entries) != 0 {
-		t.Fatalf("a start that failed left a recording: %v", entries)
+	if entries := recordingDirs(t, g.spool); len(entries) != 1 {
+		t.Fatalf("empty acceptance lost its durable recording: %v", entries)
 	}
 	g.app.Menu(Start)
 	if starts, _, _ := g.edge.counts(); starts != 2 {
@@ -331,27 +342,28 @@ func TestCaptureThatStopsByItselfKeepsWhatItRecorded(t *testing.T) {
 func TestAPieceThatCantBeWrittenStopsTheRecording(t *testing.T) {
 	f := newFixture(t)
 	f.record(f.app, "one|")
-	dirs, _ := os.ReadDir(f.spool)
+	dirs := recordingDirs(t, f.spool)
 	rec := filepath.Join(f.spool, dirs[0].Name())
-	if err := os.Chmod(rec, 0o500); err != nil {
+	block := filepath.Join(rec, ".piece-000002.mp4.part")
+	if err := os.Mkdir(block, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chmod(rec, 0o700)
-	f.app.Segment(false, []byte("two|"))
+	defer os.Remove(block)
+	f.app.Segment(false, fixtureMedia("two|"))
 	if _, stops, _ := f.edge.counts(); stops != 1 {
 		t.Fatalf("stop was asked %d times after a piece couldn't be written", stops)
 	}
 	if s := f.edge.latest(); !strings.Contains(s.note, "a piece couldn't be written") {
 		t.Fatalf("a failed piece shows %+v", s)
 	}
-	os.Chmod(rec, 0o700)
+	os.Remove(block)
 	f.app.Event(Finished, "")
 	f.idle(f.app)
 	names := f.files()
 	if len(names) != 1 {
 		t.Fatalf("recordings: %v", names)
 	}
-	if got, _ := os.ReadFile(filepath.Join(f.out, names[0])); string(got) != "OPEN|one|" {
+	if got, _ := os.ReadFile(filepath.Join(f.out, names[0])); string(got) != fixtureMovie("one|") {
 		t.Fatalf("the recording holds %q", got)
 	}
 	if s := f.edge.latest(); !strings.Contains(s.note, "a piece couldn't be written") {
@@ -366,14 +378,15 @@ func TestAPieceThatCantBeWrittenAfterStopIsSaid(t *testing.T) {
 	f := newFixture(t)
 	f.record(f.app, "one|")
 	f.app.Menu(Stop)
-	dirs, _ := os.ReadDir(f.spool)
+	dirs := recordingDirs(t, f.spool)
 	rec := filepath.Join(f.spool, dirs[0].Name())
-	if err := os.Chmod(rec, 0o500); err != nil {
+	block := filepath.Join(rec, ".piece-000002.mp4.part")
+	if err := os.Mkdir(block, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chmod(rec, 0o700)
-	f.app.Segment(false, []byte("two|"))
-	os.Chmod(rec, 0o700)
+	defer os.Remove(block)
+	f.app.Segment(false, fixtureMedia("two|"))
+	os.Remove(block)
 	if _, stops, _ := f.edge.counts(); stops != 1 {
 		t.Fatalf("stop was asked %d times", stops)
 	}
@@ -383,7 +396,7 @@ func TestAPieceThatCantBeWrittenAfterStopIsSaid(t *testing.T) {
 	if len(names) != 1 {
 		t.Fatalf("recordings: %v", names)
 	}
-	if got, _ := os.ReadFile(filepath.Join(f.out, names[0])); string(got) != "OPEN|one|" {
+	if got, _ := os.ReadFile(filepath.Join(f.out, names[0])); string(got) != fixtureMovie("one|") {
 		t.Fatalf("the recording holds %q", got)
 	}
 	if s := f.edge.latest(); s.last != filepath.Join(f.out, names[0]) || !strings.Contains(s.note, "a piece couldn't be written") {
@@ -408,26 +421,27 @@ func TestWhatCaptureLeftOutIsSaid(t *testing.T) {
 // that wasn't.
 func TestEveryRecoveryIsSaid(t *testing.T) {
 	f := newFixture(t)
-	// An older recording whose second piece isn't its own, which can't be
-	// joined.
+	// Leave the newer capture unfinished, with no old launch worker still
+	// writing when the fresh App opens the same spool.
+	f.record(f.app, "one|")
+	f.idle(f.app)
+	// An older recording whose join output is blocked.
 	bad, err := spool.Create(f.spool, "2026-11-13 18.00.00")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := bad.PutOpening([]byte("OPEN|")); err != nil {
+	if err := bad.PutOpening(fixtureOpening()); err != nil {
 		t.Fatal(err)
 	}
-	if err := bad.PutPiece(1, []byte("a|")); err != nil {
+	if err := bad.PutPiece(1, fixtureMedia("a|")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(bad.Dir, "piece-000002.mp4"), []byte("X|b|"), 0o600); err != nil {
+	if err := os.MkdirAll(filepath.Join(bad.Dir, ".2026-11-13 18.00.00 On Air (recovered).mp4.part", "blocked"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// A newer one, killed.
-	f.record(f.app, "one|")
 	f.launch()
 	names := f.files()
-	if len(names) != 1 || names[0] != "2026-11-13 18.30.01 On Air (recovered).mp4" {
+	if len(names) != 1 || names[0] != "2026-11-13 18.30.01 On Air.mp4" {
 		t.Fatalf("recovered: %v", names)
 	}
 	s := f.edge.latest()
@@ -440,11 +454,11 @@ func TestEveryRecoveryIsSaid(t *testing.T) {
 func TestAFailedJoinLeavesThePieces(t *testing.T) {
 	f := newFixture(t)
 	f.record(f.app, "one|")
-	// A second piece that isn't this recording's own can't be joined.
-	dirs, _ := os.ReadDir(f.spool)
+	// A blocked output causes a real join failure without damaging media.
+	dirs := recordingDirs(t, f.spool)
 	rec := filepath.Join(f.spool, dirs[0].Name())
-	bad := filepath.Join(rec, "piece-000002.mp4")
-	if err := os.WriteFile(bad, []byte("X|two|"), 0o600); err != nil {
+	bad := filepath.Join(rec, "."+first+".part")
+	if err := os.MkdirAll(filepath.Join(bad, "blocked"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	f.app.Menu(Stop)
@@ -459,7 +473,7 @@ func TestAFailedJoinLeavesThePieces(t *testing.T) {
 	if len(f.edge.revealed) != 1 || f.edge.revealed[0] != rec {
 		t.Fatalf("revealed %v", f.edge.revealed)
 	}
-	if got, _ := os.ReadFile(filepath.Join(rec, "piece-000001.mp4")); string(got) != "OPEN|one|" {
+	if got, _ := os.ReadFile(filepath.Join(rec, "piece-000001.mp4")); string(got) != fixtureMovie("one|") {
 		t.Fatalf("the piece is %q", got)
 	}
 	// Nothing was handed over, and nothing waits to be.
@@ -470,11 +484,11 @@ func TestAFailedJoinLeavesThePieces(t *testing.T) {
 		t.Fatalf("a hand-over was kept for a recording that wasn't joined: %v", err)
 	}
 	// With the way clear, the next launch joins it, and hands it over.
-	if err := os.Remove(bad); err != nil {
+	if err := os.RemoveAll(bad); err != nil {
 		t.Fatal(err)
 	}
 	f.launch()
-	if names := f.files(); len(names) != 1 || !strings.Contains(names[0], "(recovered)") {
+	if names := f.files(); len(names) != 1 || names[0] != first {
 		t.Fatalf("recordings: %v", names)
 	}
 }
@@ -499,6 +513,7 @@ func TestQuitFinishesTheRecordingFirst(t *testing.T) {
 	}
 	g := newFixture(t)
 	g.app.Menu(Quit)
+	g.idle(g.app)
 	if _, _, quits := g.edge.counts(); quits != 1 {
 		t.Fatal("quit with nothing recording didn't quit")
 	}
@@ -521,8 +536,8 @@ func TestTheDisplayIsRecordedWhenTheMicrophoneCantBe(t *testing.T) {
 	if s := f.edge.latest(); !s.recording || s.note != "The microphone isn't being recorded: no microphone was found." {
 		t.Fatalf("recording without the microphone shows %+v", s)
 	}
-	f.app.Segment(true, []byte("OPEN|"))
-	f.app.Segment(false, []byte("one|"))
+	f.app.Segment(true, fixtureOpening())
+	f.app.Segment(false, fixtureMedia("one|"))
 	f.app.Menu(Stop)
 	f.app.Event(Finished, "")
 	f.idle(f.app)
@@ -557,11 +572,11 @@ func TestTheMicrophoneIsLeftOutOnceARecording(t *testing.T) {
 	if starts, _, _ := f.edge.counts(); starts != 2 {
 		t.Fatalf("capture was started %d times", starts)
 	}
-	if s := f.edge.latest(); s.recording || s.last != "" || s.note != "On Air can't see the screen." {
+	if s := f.edge.latest(); s.recording || s.last != "" || !strings.Contains(s.note, "Nothing was recorded") || !strings.Contains(s.note, "On Air can't see the screen.") {
 		t.Fatalf("a start that failed shows %+v", s)
 	}
-	if entries, _ := os.ReadDir(f.spool); len(entries) != 0 {
-		t.Fatalf("a start that failed left a recording: %v", entries)
+	if entries := recordingDirs(t, f.spool); len(entries) != 1 {
+		t.Fatalf("empty acceptance lost its durable recording: %v", entries)
 	}
 	// A second word about the microphone is a failure, not a third start.
 	g := withMicrophone(t)
@@ -573,7 +588,7 @@ func TestTheMicrophoneIsLeftOutOnceARecording(t *testing.T) {
 	if starts, _, _ := g.edge.counts(); starts != 2 {
 		t.Fatalf("capture was started %d times", starts)
 	}
-	if s := g.edge.latest(); s.recording || s.note != "capture didn't start with it, again." {
+	if s := g.edge.latest(); s.recording || !strings.Contains(s.note, "Nothing was recorded") || !strings.Contains(s.note, "capture didn't start with it, again.") {
 		t.Fatalf("a second microphone failure shows %+v", s)
 	}
 	// So is any word about it when none was asked for.
@@ -593,8 +608,8 @@ func TestARecordingWithoutTheMicrophoneThatStopsByItselfSaysBoth(t *testing.T) {
 	f.app.Event(MicrophoneAllowed, "")
 	f.app.Event(MicrophoneFailed, "no microphone was found.")
 	f.app.Event(Started, "")
-	f.app.Segment(true, []byte("OPEN|"))
-	f.app.Segment(false, []byte("one|"))
+	f.app.Segment(true, fixtureOpening())
+	f.app.Segment(false, fixtureMedia("one|"))
 	f.app.Event(Failed, "capture stopped: the display went away.")
 	f.idle(f.app)
 	s := f.edge.latest()
@@ -616,8 +631,8 @@ func TestQuitWhileStartingFinishesTheRecording(t *testing.T) {
 	if _, stops, _ := f.edge.counts(); stops != 1 {
 		t.Fatalf("capture that started after Quit was stopped %d times", stops)
 	}
-	f.app.Segment(true, []byte("OPEN|"))
-	f.app.Segment(false, []byte("one|"))
+	f.app.Segment(true, fixtureOpening())
+	f.app.Segment(false, fixtureMedia("one|"))
 	f.app.Event(Finished, "")
 	f.idle(f.app)
 	for i := 0; i < 2000; i++ {
@@ -718,8 +733,8 @@ func TestARefusedMicrophoneIsSaidWithHowToAllowIt(t *testing.T) {
 	if s := f.edge.latest(); s.note != "The microphone isn't being recorded: "+refused {
 		t.Fatalf("word of a microphone that isn't recorded shows %+v", s)
 	}
-	f.app.Segment(true, []byte("OPEN|"))
-	f.app.Segment(false, []byte("one|"))
+	f.app.Segment(true, fixtureOpening())
+	f.app.Segment(false, fixtureMedia("one|"))
 	f.app.Menu(Stop)
 	f.app.Event(Finished, "")
 	f.idle(f.app)
@@ -760,8 +775,8 @@ func TestQuitWhileTheMicrophoneIsAskedFor(t *testing.T) {
 	if starts, _, quits := f.edge.counts(); starts != 0 || quits != 1 {
 		t.Fatalf("quit while the microphone was asked for: %d starts, %d quits", starts, quits)
 	}
-	if entries, _ := os.ReadDir(f.spool); len(entries) != 0 {
-		t.Fatalf("quit while the microphone was asked for left a recording: %v", entries)
+	if entries := recordingDirs(t, f.spool); len(entries) != 1 {
+		t.Fatalf("empty acceptance lost its durable recording: %v", entries)
 	}
 }
 
@@ -781,8 +796,8 @@ func TestTheMenuSaysWhenTheMicrophoneIsntHeard(t *testing.T) {
 	if s := f.edge.latest(); !s.recording || s.note != "" {
 		t.Fatalf("once the microphone is heard the dot shows %+v", s)
 	}
-	f.app.Segment(true, []byte("OPEN|"))
-	f.app.Segment(false, []byte("one|"))
+	f.app.Segment(true, fixtureOpening())
+	f.app.Segment(false, fixtureMedia("one|"))
 	f.app.Menu(Stop)
 	f.app.Event(Finished, "")
 	f.idle(f.app)
@@ -811,8 +826,8 @@ func TestAMicrophoneNeverHeardIsSaidOnceSaved(t *testing.T) {
 	f.app.Menu(Start)
 	f.app.Event(MicrophoneAllowed, "")
 	f.app.Event(Started, "")
-	f.app.Segment(true, []byte("OPEN|"))
-	f.app.Segment(false, []byte("one|"))
+	f.app.Segment(true, fixtureOpening())
+	f.app.Segment(false, fixtureMedia("one|"))
 	f.app.Menu(Stop)
 	f.app.Event(MicrophoneQuiet, "nothing came from it.")
 	if s := f.edge.latest(); s.note != "Finishing…" {
@@ -837,4 +852,67 @@ func TestAMicrophoneNeverHeardIsSaidOnceSaved(t *testing.T) {
 	if s := f.edge.latest(); !s.recording || s.note != "" {
 		t.Fatalf("the next recording shows %+v", s)
 	}
+}
+
+// These fixtures use the same valid fragmented MP4 shape as the staging tests.
+// Every named fragment is four seconds, matching the behavior tests' clock.
+func wordFixture(n uint32) []byte { return binary.BigEndian.AppendUint32(nil, n) }
+func atomFixture(kind string, parts ...[]byte) []byte {
+	b := bytes.Join(parts, nil)
+	return bytes.Join([][]byte{wordFixture(uint32(8 + len(b))), []byte(kind), b}, nil)
+}
+func fullFixture(flags uint32, parts ...[]byte) []byte {
+	return bytes.Join(append([][]byte{wordFixture(flags)}, parts...), nil)
+}
+
+// Valid synthetic boxes, the same shape used by the staging acceptance suite.
+// Returned media excludes its opening, exactly as capture supplies it.
+func mediaFixture(decode, duration uint32, payload string) (opening, media []byte) {
+	tkhd := atomFixture("tkhd", fullFixture(3, make([]byte, 8), wordFixture(1), wordFixture(0), wordFixture(0), make([]byte, 60)))
+	mdhd := atomFixture("mdhd", fullFixture(0, make([]byte, 8), wordFixture(1000), wordFixture(0), wordFixture(0)))
+	hdlr := atomFixture("hdlr", fullFixture(0, wordFixture(0), []byte("vide"), make([]byte, 12), []byte("fixture\x00")))
+	track := atomFixture("trak", tkhd, atomFixture("mdia", mdhd, hdlr, atomFixture("minf")))
+	trex := atomFixture("trex", fullFixture(0, wordFixture(1), wordFixture(1), wordFixture(0), wordFixture(0), wordFixture(0)))
+	opening = bytes.Join([][]byte{atomFixture("ftyp", []byte("iso6"), wordFixture(0), []byte("iso6mp41")), atomFixture("moov", atomFixture("mvhd", fullFixture(0, make([]byte, 8), wordFixture(1000), make([]byte, 80))), track, atomFixture("mvex", trex))}, nil)
+	moof := func(offset uint32) []byte {
+		tfhd := atomFixture("tfhd", fullFixture(0x020018, wordFixture(1), wordFixture(duration), wordFixture(uint32(len(payload)))))
+		tfdt := atomFixture("tfdt", fullFixture(0x01000000, binary.BigEndian.AppendUint64(nil, uint64(decode))))
+		trun := atomFixture("trun", fullFixture(1, wordFixture(1), wordFixture(offset)))
+		return atomFixture("moof", atomFixture("mfhd", fullFixture(0, wordFixture(1))), atomFixture("traf", tfhd, tfdt, trun))
+	}
+	media = bytes.Join([][]byte{moof(uint32(len(moof(0)) + 8)), atomFixture("mdat", []byte(payload))}, nil)
+	return
+}
+
+func fixtureOpening() []byte {
+	o, _ := mediaFixture(0, 4000, "")
+	return o
+}
+
+func recordingDirs(t *testing.T, path string) []os.DirEntry {
+	t.Helper()
+	entries, err := os.ReadDir(path)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	var dirs []os.DirEntry
+	for _, e := range entries {
+		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+			dirs = append(dirs, e)
+		}
+	}
+	return dirs
+}
+
+func fixtureMedia(payload string) []byte {
+	_, m := mediaFixture(0, 4000, payload)
+	return m
+}
+
+func fixtureMovie(payloads ...string) string {
+	b := fixtureOpening()
+	for _, p := range payloads {
+		b = append(b, fixtureMedia(p)...)
+	}
+	return string(b)
 }

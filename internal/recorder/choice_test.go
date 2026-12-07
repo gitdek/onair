@@ -69,8 +69,8 @@ func (f *fixture) started() Target {
 // stopped stops a recording with one piece and waits for its join.
 func (f *fixture) stopped() {
 	f.t.Helper()
-	f.app.Segment(true, []byte("OPEN|"))
-	f.app.Segment(false, []byte("one|"))
+	f.app.Segment(true, fixtureOpening())
+	f.app.Segment(false, fixtureMedia("one|"))
 	f.app.Menu(Stop)
 	f.app.Event(Finished, "")
 	f.idle(f.app)
@@ -278,8 +278,8 @@ func TestAWindowThatClosesMidRecordingEndsIt(t *testing.T) {
 	f.connected(builtIn)
 	f.app.WindowPicked("Video Call")
 	f.started()
-	f.app.Segment(true, []byte("OPEN|"))
-	f.app.Segment(false, []byte("one|"))
+	f.app.Segment(true, fixtureOpening())
+	f.app.Segment(false, fixtureMedia("one|"))
 	f.app.Event(WindowClosed, "")
 	if _, stops, _ := f.edge.counts(); stops != 1 {
 		t.Fatalf("capture was stopped %d times", stops)
@@ -316,8 +316,8 @@ func TestAWindowThatClosesSaysWhatCaptureLeftOut(t *testing.T) {
 	f.connected(builtIn)
 	f.app.WindowPicked("Video Call")
 	f.started()
-	f.app.Segment(true, []byte("OPEN|"))
-	f.app.Segment(false, []byte("one|"))
+	f.app.Segment(true, fixtureOpening())
+	f.app.Segment(false, fixtureMedia("one|"))
 	f.app.Event(WindowClosed, "")
 	f.app.Event(Finished, "0 frames and 2 sound buffers were dropped, and 0 frames of sound came too late or too early to mix.")
 	f.idle(f.app)
@@ -388,7 +388,7 @@ func TestWhatTheEdgeCantFindGivesWay(t *testing.T) {
 	if starts, _, _ := f.edge.counts(); starts != 4 {
 		t.Fatalf("capture was started %d times", starts)
 	}
-	if s := f.edge.latest(); s.recording || s.note != "no display was found." {
+	if s := f.edge.latest(); s.recording || !strings.Contains(s.note, "Nothing was recorded") || !strings.Contains(s.note, "no display was found.") {
 		t.Fatalf("with nothing left to record: %+v", s)
 	}
 	// An area the edge can't fit gives way to its whole display.
