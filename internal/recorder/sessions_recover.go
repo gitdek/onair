@@ -56,6 +56,13 @@ func (d *SessionDriver) restore() error {
 	if d.kept.Creating == nil {
 		d.kept.Creating = make(map[int]bool)
 	}
+	if d.kept.Contexts == nil {
+		d.kept.Contexts = make(map[int]string)
+	}
+	if d.kept.Imports == nil {
+		d.kept.Imports = make(map[int]string)
+	}
+	var adopting []*sessionPieces
 	dirs := make(map[string]int)
 	for id, dir := range d.kept.Directories {
 		dirs[dir] = id
@@ -95,7 +102,32 @@ func (d *SessionDriver) restore() error {
 		}
 		if !exists {
 			if id == 0 {
-				d.legacy = append(d.legacy, dir)
+				if !d.integrated {
+					d.legacy = append(d.legacy, dir)
+				} else {
+					h, err := d.legacyRecording(dir, hand, hasHand)
+					if err != nil {
+						return err
+					}
+					if h != nil {
+						if h.handoverOnly {
+							h.id = -len(d.handles) - 1
+							d.handles[dir] = h
+							d.jobs = append(d.jobs, sessionJob{h: h})
+						} else {
+							if !validSessionJoinedName(h.name) {
+								return fmt.Errorf("%s has an invalid import destination", dir)
+							}
+							adopting = append(adopting, h)
+						}
+					}
+				}
+				continue
+			}
+			if name := d.kept.Imports[id]; name != "" {
+				h := &sessionPieces{id: id, dir: dir, name: name, importing: true}
+				d.handles[dir] = h
+				d.opening = append(d.opening, h)
 				continue
 			}
 			if !d.kept.Creating[id] || hasHand {
@@ -116,6 +148,9 @@ func (d *SessionDriver) restore() error {
 		if !validSessionPieces(k, dir) || id != 0 && k.Core.ID != strconv.Itoa(id) || hasHand && hand.File() != k.JoinedName {
 			return fmt.Errorf("%s isn't a pieces record On Air can read", dir)
 		}
+		if name := d.kept.Imports[id]; name != "" && name != k.JoinedName {
+			return fmt.Errorf("%s doesn't match its saved import destination", dir)
+		}
 		owner := id
 		if owner == 0 {
 			owner, _ = strconv.Atoi(k.Core.ID)
@@ -123,13 +158,20 @@ func (d *SessionDriver) restore() error {
 				owner = 0
 			}
 		}
-		h := &sessionPieces{id: owner, dir: dir, name: k.JoinedName, delivered: k.Core.Meta.HandedOver || hasHand && hand.Delivered()}
+		h := &sessionPieces{id: owner, dir: dir, name: k.JoinedName, delivered: k.Core.Meta.HandedOver || hasHand && hand.Delivered(), importing: d.kept.Imports[id] != "", phase: k.Core.Meta.Phase, retryable: k.Stopped || k.Core.Meta.Phase == "JoinFailed" || k.Core.Meta.Phase == "HandoverFailed"}
 		d.handles[dir] = h
 		d.opening = append(d.opening, h)
 		if id == 0 {
 			// Acknowledgement releases session metadata, not the recording's
 			// pieces handle. Launch is one retry/retention trigger for it.
 			d.jobs = append(d.jobs, sessionJob{h: h})
+		}
+	}
+	if d.integrated {
+		for id, r := range d.kept.Records {
+			if session.IsRunning(r) {
+				d.addReason(id, "Recovered a recording that was cut short.")
+			}
 		}
 	}
 	d.core.Control.Online = false
@@ -141,6 +183,11 @@ func (d *SessionDriver) restore() error {
 			}
 		}
 	}
+	for _, h := range adopting {
+		if err := d.acceptImport(h); err != nil {
+			return err
+		}
+	}
 	d.kept.Launch++
 	if err := os.MkdirAll(d.root, 0o700); err != nil {
 		return err
@@ -148,16 +195,23 @@ func (d *SessionDriver) restore() error {
 	return d.save()
 }
 
-func validSessionPieces(k sessionPieceRecord, dir string) bool {
-	b, m := k.Core, k.Core.Meta
-	name := strings.ToLower(k.JoinedName)
-	if k.Version != 1 || b.ID == "" || b.Spool != dir || b.Limit != 3 || len(b.Pieces) > 21600 || name == "" || k.JoinedName != filepath.Base(k.JoinedName) || strings.ContainsAny(name, "/\\\x00") || strings.HasPrefix(name, ".") || name == "init.mp4" || strings.HasPrefix(name, "piece-") {
+func validSessionJoinedName(name string) bool {
+	lower := strings.ToLower(name)
+	if name == "" || name != filepath.Base(name) || strings.ContainsAny(name, "/\\\x00") || strings.HasPrefix(name, ".") || lower == "init.mp4" || strings.HasPrefix(lower, "piece-") {
 		return false
 	}
 	for _, reserved := range []string{"pieces.json", "handover.json", "done"} {
-		if strings.EqualFold(k.JoinedName, reserved) {
+		if strings.EqualFold(name, reserved) {
 			return false
 		}
+	}
+	return true
+}
+
+func validSessionPieces(k sessionPieceRecord, dir string) bool {
+	b, m := k.Core, k.Core.Meta
+	if k.Version != 1 || b.ID == "" || b.Spool != dir || b.Limit != 3 || len(b.Pieces) > 21600 || !validSessionJoinedName(k.JoinedName) {
+		return false
 	}
 	switch m.Phase {
 	case "Capture", "Write", "Name", "DiscardPiece", "Empty", "JoinReady", "Join", "PublishJoin", "JoinFailed", "DiscardJoinRetry", "DiscardJoinFailed", "HandoverReady", "Handover", "HandoverFailed", "Retained", "Remove", "Done":
@@ -220,6 +274,10 @@ func (d *SessionDriver) piecesOptions(h *sessionPieces) spool.PiecesOptions {
 				return d.fail(err)
 			}
 		}
+		if point == "before-handover" && d.progress != nil {
+			// Delivery reports any failure to create the default folder.
+			_ = d.progress(h.id, h.name)
+		}
 		if point == "before-save" {
 			h.saving = true
 		} else if point == "after-save" {
@@ -274,7 +332,13 @@ func (d *SessionDriver) openPieces(h *sessionPieces) error {
 	if err := d.failed(); err != nil {
 		return err
 	}
-	if h.creating {
+	if h.importing {
+		c, err := spool.Open(h.dir).ImportPieces(strconv.Itoa(h.id), h.name, d.piecesOptions(h))
+		if err != nil {
+			return d.fail(err)
+		}
+		h.caller = c
+	} else if h.creating {
 		if err := d.createPieces(h); err != nil {
 			return d.fail(err)
 		}
@@ -285,8 +349,18 @@ func (d *SessionDriver) openPieces(h *sessionPieces) error {
 		}
 		h.caller = c
 	}
+	if d.integrated {
+		if err := h.caller.DiscardRemnants(); err != nil {
+			return d.fail(err)
+		}
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if h.importing {
+		delete(d.kept.Imports, h.id)
+		h.importing = false
+		return d.save()
+	}
 	if d.kept.Creating[h.id] {
 		delete(d.kept.Creating, h.id)
 		return d.save()

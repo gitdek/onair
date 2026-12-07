@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
+	"github.com/gitdek/onair/core/handover/handover"
 	"github.com/gitdek/onair/core/session/session"
+	"github.com/gitdek/onair/internal/delivery"
 	"github.com/gitdek/onair/internal/spool"
 )
 
@@ -72,17 +76,18 @@ func (d *SessionDriver) work() {
 			delete(d.kept.Reasons, id)
 			delete(d.kept.Ends, id)
 			delete(d.kept.Creating, id)
+			delete(d.kept.Contexts, id)
 			continue
 		}
 		if d.core.RequestFinish() {
 			id = d.core.Control.Finishing
 			h := d.handles[d.kept.Directories[id]]
-			cause, reason := d.core.Records[id-1].Cause, d.kept.Reasons[id]
+			cause, reason, context := d.core.Records[id-1].Cause, d.kept.Reasons[id], d.kept.Contexts[id]
 			if err := d.save(); err != nil {
 				return
 			}
 			d.mu.Unlock()
-			n, err := d.finish(h, cause, reason)
+			n, err := d.finish(h, cause, reason, context)
 			d.mu.Lock()
 			if err != nil {
 				d.fail(err)
@@ -145,7 +150,7 @@ func (d *SessionDriver) drained() bool {
 	return true
 }
 
-func (d *SessionDriver) finish(h *sessionPieces, cause int, reason string) (SessionNotice, error) {
+func (d *SessionDriver) finish(h *sessionPieces, cause int, reason, context string) (SessionNotice, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if err := d.failed(); err != nil {
@@ -174,8 +179,10 @@ func (d *SessionDriver) finish(h *sessionPieces, cause int, reason string) (Sess
 	s := h.caller.Snapshot()
 	d.mu.Lock()
 	h.delivered = s.Core.Meta.HandedOver
+	h.phase = s.Core.Meta.Phase
+	h.retryable = !h.delivered && h.phase != "Empty"
 	d.mu.Unlock()
-	return sessionWords(h.id, h.dir, s, cause, reason, err)
+	return d.words(h, s, cause, reason, context, err)
 }
 
 // sessionWords runs only when the pieces operation settles. Once saved, these
@@ -299,9 +306,12 @@ func (d *SessionDriver) queueJob(job sessionJob) {
 
 func (d *SessionDriver) runJob(job sessionJob) error {
 	h := job.h
+	if h.handoverOnly {
+		return d.runOldHandover(h)
+	}
 	h.mu.Lock()
 	before := h.caller.Snapshot()
-	if job.retry && (before.Core.Meta.Phase == "JoinFailed" || before.Core.Meta.Phase == "HandoverFailed") {
+	if job.retry && !before.Core.Meta.RetryPending && (before.Core.Meta.Phase == "JoinFailed" || before.Core.Meta.Phase == "HandoverFailed") {
 		if err := h.caller.AskRetry(); err != nil {
 			h.mu.Unlock()
 			return d.fail(err)
@@ -315,15 +325,26 @@ func (d *SessionDriver) runJob(job sessionJob) error {
 	after := h.caller.Snapshot()
 	d.mu.Lock()
 	h.delivered = after.Core.Meta.HandedOver
+	h.phase = after.Core.Meta.Phase
+	h.retryable = !h.delivered && h.phase != "Empty"
 	d.mu.Unlock()
 	var n SessionNotice
-	if !before.Core.Meta.HandedOver && after.Core.Meta.HandedOver {
-		n, err = sessionWords(h.id, h.dir, after, session.RetryLimitCause, "", err)
+	if d.integrated && before.Core.Meta.HandedOver && err != nil {
+		n, err = maintenanceNotice(h, after, err)
+		if err != nil {
+			h.mu.Unlock()
+			return err
+		}
+	} else if !before.Core.Meta.HandedOver && after.Core.Meta.Phase != "Empty" && (after.Core.Meta.HandedOver || d.integrated) {
+		n, err = d.words(h, after, session.RetryLimitCause, "", "", err)
 		if err != nil {
 			h.mu.Unlock()
 			return err
 		}
 		n.Kind = "hand-over"
+		if !after.Core.Meta.HandedOver {
+			n.Kind = "retry"
+		}
 	}
 	h.mu.Unlock()
 	if n.Kind != "" {
@@ -332,4 +353,136 @@ func (d *SessionDriver) runJob(job sessionJob) error {
 	// Ordinary retry/retention errors stay dormant in pieces/delivery. The
 	// next explicit trigger may try again, without a background error loop.
 	return nil
+}
+
+// Pieces returns delivery's maintenance error. Its saved cleanup state tells
+// us which existing menu words apply, without running the removal a second time.
+func maintenanceNotice(h *sessionPieces, s spool.PiecesSnapshot, runErr error) (SessionNotice, error) {
+	var origin struct {
+		Core   handover.Handover `json:"core"`
+		Folder string            `json:"folder"`
+	}
+	b, err := os.ReadFile(filepath.Join(h.dir, "handover.json"))
+	if err != nil {
+		return SessionNotice{}, err
+	}
+	if err := json.Unmarshal(b, &origin); err != nil {
+		return SessionNotice{}, err
+	}
+	n := SessionNotice{ID: h.id, Kind: "retry", Path: filepath.Join(origin.Folder, s.JoinedName)}
+	if s.Core.Meta.Phase == "Remove" {
+		n.Text = fmt.Sprintf("On Air couldn't remove the pieces in %s: %v. It tries again later.", h.dir, runErr)
+		return n, nil
+	}
+	r := delivery.Report{File: s.JoinedName, Folder: origin.Folder, Path: n.Path, Delivered: true, Err: runErr}
+	if origin.Core.Record.Cleanup == handover.CleanupFailed {
+		r.Err, r.RemoveErr = nil, runErr
+	}
+	n.Text = word(r, origin.Folder)
+	return n, nil
+}
+
+func (d *SessionDriver) canRetry() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, h := range d.handles {
+		if h.retryable {
+			return true
+		}
+	}
+	return false
+}
+
+// Folder selection retries delivery only. The explicit action retries joins
+// too, independently of the core's current capture and finishing FIFO.
+func (d *SessionDriver) retryAll(handOnly bool) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.failed(); err != nil {
+		return err
+	}
+	var dirs []string
+	for dir, h := range d.handles {
+		if !h.retryable || handOnly && !h.handoverOnly && h.phase != "Handover" && h.phase != "HandoverFailed" && h.phase != "HandoverReady" {
+			continue
+		}
+		active := false
+		for _, owned := range d.kept.Directories {
+			active = active || owned == dir
+		}
+		if !active {
+			dirs = append(dirs, dir)
+		}
+	}
+	sort.Strings(dirs)
+	for _, dir := range dirs {
+		d.queueJob(sessionJob{h: d.handles[dir], retry: true})
+	}
+	d.kickLocked()
+	return nil
+}
+
+// The independent driver supplies the same outcome and manifest. App adds its
+// established words before the complete notice is saved, never at display time.
+func (d *SessionDriver) words(h *sessionPieces, s spool.PiecesSnapshot, cause int, reason, context string, runErr error) (SessionNotice, error) {
+	n, err := sessionWords(h.id, h.dir, s, cause, reason, runErr)
+	if err != nil || !d.integrated {
+		return n, err
+	}
+	if n.Result.Empty {
+		n.Text = join(n.Text, context)
+		return n, nil
+	}
+	kept, duration := 0, 0
+	var gaps []string
+	for i, p := range s.Core.Pieces {
+		if p.Omitted {
+			gaps = append(gaps, fmt.Sprintf("Piece %d was omitted: a gap of %s (%d ms).", i+1, time.Duration(p.Gap)*time.Millisecond, p.Gap))
+		} else if p.Known {
+			kept++
+			duration += p.Duration
+		}
+	}
+	howMuch := count(kept, 0)
+	if kept > 0 {
+		howMuch = count(kept, float64(duration)/1000/float64(kept))
+	}
+	reason = strings.ReplaceAll(reason, "Recovered a recording that was cut short.", "Recovered a recording that was cut short: "+howMuch+".")
+	if strings.HasPrefix(reason, "Recording stopped by itself:") {
+		reason = join(reason, "What was recorded is saved: "+howMuch+".")
+	}
+	var origin struct {
+		Folder string `json:"folder"`
+	}
+	b, readErr := os.ReadFile(filepath.Join(h.dir, "handover.json"))
+	if readErr == nil {
+		if err := json.Unmarshal(b, &origin); err != nil {
+			return n, err
+		}
+	}
+	var end string
+	switch {
+	case s.Core.Meta.HandedOver:
+		end = word(delivery.Report{Handed: true, File: s.JoinedName, Folder: origin.Folder, Path: n.Path}, origin.Folder)
+	case s.Core.Meta.Phase == "HandoverFailed" || s.Core.Meta.Phase == "Handover" || s.Stopped:
+		n.Path = filepath.Join(h.dir, s.JoinedName)
+		r := delivery.Report{File: s.JoinedName, Folder: origin.Folder, Path: n.Path}
+		if s.Core.Meta.Phase == "HandoverFailed" {
+			r.Failed = s.Detail
+		} else {
+			r.Err = runErr
+			if r.Err == nil {
+				r.Err = errors.New(s.Detail)
+			}
+		}
+		end = word(r, origin.Folder)
+	default:
+		detail := s.Detail
+		if detail == "" && runErr != nil {
+			detail = runErr.Error()
+		}
+		end = fmt.Sprintf("The recording is safe in pieces in %s, but joining it failed: %s", h.dir, detail)
+	}
+	n.Text = join(reason, context, join(gaps...), end)
+	return n, nil
 }

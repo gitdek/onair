@@ -63,6 +63,10 @@ type SessionSnapshot struct {
 type SessionDriver struct {
 	mu   sync.Mutex
 	root string
+
+	integrated bool
+	progress   func(int, string) error
+
 	opts SessionOptions
 	core *session.Session
 	kept sessionRecord
@@ -90,14 +94,18 @@ type SessionDriver struct {
 }
 
 type sessionPieces struct {
-	mu        sync.Mutex
-	id        int
-	dir       string
-	name      string
-	caller    *spool.PiecesCaller
-	creating  bool
-	saving    bool // accessed only while this handle is held
-	delivered bool // protected by the driver's mu
+	mu           sync.Mutex
+	id           int
+	dir          string
+	name         string
+	caller       *spool.PiecesCaller
+	creating     bool
+	saving       bool   // accessed only while this handle is held
+	delivered    bool   // protected by the driver's mu
+	phase        string // protected by the driver's mu
+	retryable    bool   // protected by the driver's mu
+	handoverOnly bool
+	importing    bool
 }
 
 type sessionJob struct {
@@ -109,6 +117,10 @@ type sessionJob struct {
 // Launch and reconciliation never resume capture with this retry policy. Media
 // recovery and finishing run asynchronously, including on the initial launch.
 func (a *App) OpenSessions(opts SessionOptions) (*SessionDriver, error) {
+	return a.openSessions(opts, false)
+}
+
+func (a *App) openSessions(opts SessionOptions, integrated bool) (*SessionDriver, error) {
 	a.mu.Lock()
 	root, edge, now := a.spool, a.edge, a.now
 	a.mu.Unlock()
@@ -134,7 +146,7 @@ func (a *App) OpenSessions(opts SessionOptions) (*SessionDriver, error) {
 			}
 		}
 	}
-	d := &SessionDriver{root: root, opts: opts, core: session.New(sessionCapacity, 0), handles: make(map[string]*sessionPieces)}
+	d := &SessionDriver{integrated: integrated, root: root, opts: opts, core: session.New(sessionCapacity, 0), handles: make(map[string]*sessionPieces)}
 	if d.opts.Display == nil {
 		d.opts.Display = func(n SessionNotice) error {
 			if edge == nil {
@@ -151,9 +163,11 @@ func (a *App) OpenSessions(opts SessionOptions) (*SessionDriver, error) {
 	if err := d.restore(); err != nil {
 		return nil, err
 	}
-	d.mu.Lock()
-	d.kickLocked()
-	d.mu.Unlock()
+	if !integrated {
+		d.mu.Lock()
+		d.kickLocked()
+		d.mu.Unlock()
+	}
 	return d, nil
 }
 

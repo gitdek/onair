@@ -3,6 +3,7 @@ package live
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -75,41 +76,58 @@ func session(t *testing.T, wrap func(recorder.Edge) recorder.Edge, trouble func(
 	do("Start", func() { app.Menu(recorder.Start) })
 	do("the microphone allowed", func() { app.Event(recorder.MicrophoneAllowed, "") })
 	do("Started", func() { app.Event(recorder.Started, "") })
-	do("the opening segment", func() { app.Segment(true, []byte("OPEN|")) })
-	trouble()
-	do("a segment", func() { app.Segment(false, []byte("one|")) })
-	do("Show Live Context, off", func() { app.Menu(recorder.ToggleLive) })
-	do("Show Live Context, on", func() { app.Menu(recorder.ToggleLive) })
-	trouble()
-	do("a segment", func() { app.Segment(false, []byte("two|")) })
-	do("Stop", func() { app.Menu(recorder.Stop) })
-	do("the last segment", func() { app.Segment(false, []byte("three|")) })
-	do("Finished", func() { app.Event(recorder.Finished, "") })
-	// The join and the hand-over run on the recorder's own goroutine: wait
-	// until they are done and nothing more is said.
-	waitFor(t, "the hand-over", func() bool {
-		calls := log.said()
-		return len(calls) > 0 && strings.Contains(strings.Join(calls, "\n"), "Handed")
-	})
-	for n := -1; n != len(log.said()); {
-		n = len(log.said())
-		time.Sleep(100 * time.Millisecond)
+	opening, err := os.ReadFile("../spool/testdata/writer/init.mp4")
+	if err != nil {
+		t.Fatal(err)
 	}
-	files := map[string]string{}
-	for _, sub := range []string{"out", "."} {
-		entries, err := os.ReadDir(filepath.Join(dir, sub))
+	var media [][]byte
+	for i := 1; i <= 3; i++ {
+		b, err := os.ReadFile(fmt.Sprintf("../spool/testdata/writer/piece-%06d.mp4", i))
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, e := range entries {
-			if e.Type().IsRegular() {
-				b, err := os.ReadFile(filepath.Join(dir, sub, e.Name()))
-				if err != nil {
-					t.Fatal(err)
-				}
-				files[filepath.Join(sub, e.Name())] = string(b)
-			}
+		media = append(media, b[len(opening):])
+	}
+	do("the opening segment", func() { app.Segment(true, opening) })
+	trouble()
+	do("a segment", func() { app.Segment(false, media[0]) })
+	do("Show Live Context, off", func() { app.Menu(recorder.ToggleLive) })
+	do("Show Live Context, on", func() { app.Menu(recorder.ToggleLive) })
+	trouble()
+	do("a segment", func() { app.Segment(false, media[1]) })
+	do("Stop", func() { app.Menu(recorder.Stop) })
+	do("the last segment", func() { app.Segment(false, media[2]) })
+	do("Finished", func() { app.Event(recorder.Finished, "") })
+	// Wait for the driver's end acknowledgement as well as publication.
+	driver, err := app.UseSessions(recorder.SessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := driver.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{}
+	err = filepath.WalkDir(dir, func(path string, e fs.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
+		if e.Type().IsRegular() {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(dir, path)
+			if err != nil {
+				return err
+			}
+			files[rel] = strings.ReplaceAll(string(b), dir, "<dir>")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 	return log.said(), files
 }
@@ -135,8 +153,20 @@ func TestTheRecorderIsTheSameWhateverTheLiveSideDoes(t *testing.T) {
 	never := make(chan struct{})
 	defer close(never)
 	want, wantFiles := session(t, func(e recorder.Edge) recorder.Edge { return e }, func() {})
-	if wantFiles["out/2026-11-14 15.00.01 On Air.mp4"] != "OPEN|one|two|three|" || !strings.Contains(wantFiles["settings.json"], `"live": true`) {
-		t.Fatalf("the recording without the live side left %v", wantFiles)
+	opening, err := os.ReadFile("../spool/testdata/writer/init.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := append([]byte(nil), opening...)
+	for i := 1; i <= 3; i++ {
+		piece, err := os.ReadFile(fmt.Sprintf("../spool/testdata/writer/piece-%06d.mp4", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected = append(expected, piece[len(opening):]...)
+	}
+	if wantFiles["out/2026-11-14 15.00.01 On Air.mp4"] != string(expected) || !strings.Contains(wantFiles["settings.json"], `"live": true`) {
+		t.Fatal("the recording without the live side lost writer bytes or its saved setting")
 	}
 	nonsense := Found{Semantic: true, StrongMeetings: []string{"x", ""}, StrongItems: []string{"y"},
 		Meetings: []Meeting{{ID: "x", Title: strings.Repeat("t", 1<<20), URL: "javascript:void(0)", Passages: []Passage{{}}}, {}},
@@ -243,7 +273,12 @@ func TestTheRecorderIsTheSameWhateverTheLiveSideDoes(t *testing.T) {
 				t.Fatalf("the recorder did something else with the live side:\n%s\n\nwithout it:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 			}
 			if !reflect.DeepEqual(files, wantFiles) {
-				t.Fatalf("the recorder left %v with the live side, and %v without it", files, wantFiles)
+				for path, want := range wantFiles {
+					if got, ok := files[path]; !ok || got != want {
+						t.Errorf("file differs with the live side: %s (got %d bytes, want %d)", path, len(got), len(want))
+					}
+				}
+				t.Fatalf("the recorder left different files: got %d, want %d", len(files), len(wantFiles))
 			}
 		})
 	}
@@ -273,4 +308,13 @@ func TestTheTapTellsTheLiveSideWhatTheRecorderDoes(t *testing.T) {
 	app.Menu(recorder.Stop)
 	app.Event(recorder.Finished, "")
 	waitFor(t, "listening to stop", func() bool { _, l := screen.said(); return len(l) == 2 && !l[1] })
+	driver, err := app.UseSessions(recorder.SessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := driver.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
 }

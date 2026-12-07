@@ -37,6 +37,7 @@ type Choices struct {
 	Folder   string   // names the folder recordings go to
 	Live     bool     // whether Live Context is on
 	Judge    string   // the model asked about the call, or none
+	CanRetry bool     // a join or hand-over is waiting for a retry
 }
 
 // Choice is a display in the menu.
@@ -230,7 +231,6 @@ func (a *App) withoutTarget() bool {
 	}
 	a.asked, a.note = c, "Starting…"
 	a.show()
-	a.edge.Start(c)
 	return true
 }
 
@@ -272,6 +272,9 @@ const ownFolder = "On Air's own folder, until one is picked"
 // lock is held.
 func (a *App) choices() Choices {
 	c := Choices{Open: a.state == idle, Folder: ownFolder, Live: a.live, Judge: a.judge}
+	if a.sessions != nil {
+		c.CanRetry = a.sessions.canRetry()
+	}
 	if a.folder != "" {
 		c.Folder = filepath.Base(a.folder)
 	}
