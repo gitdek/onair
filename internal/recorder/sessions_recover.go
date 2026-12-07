@@ -165,6 +165,11 @@ func (d *SessionDriver) restore() error {
 			// Acknowledgement releases session metadata, not the recording's
 			// pieces handle. Launch is one retry/retention trigger for it.
 			d.jobs = append(d.jobs, sessionJob{h: h})
+		} else if n, ok := d.kept.Ends[id]; ok && n.Result.Outcome == session.Kept && !n.Result.Empty {
+			// Keep this launch's retry behind replay and durable acknowledgement
+			// of the saved end. Ends first produced during recovery must wait
+			// for another retry trigger if their finishing fails.
+			d.jobs = append(d.jobs, sessionJob{h: h})
 		}
 	}
 	if d.integrated {
