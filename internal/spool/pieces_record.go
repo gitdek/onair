@@ -114,12 +114,26 @@ func (r *Recording) LoadPieces(opts PiecesOptions) (*PiecesCaller, error) {
 	return c, nil
 }
 
+// validJoinedName refuses the recording's own files in any letter case, since
+// macOS volumes ignore it by default: "Handover.json" is delivery's record
+// there, and "INIT.MP4" the opening segment. EqualFold also matches a long s,
+// which those volumes take for an s. Of the names a join must not take, only
+// the two records have an s, so lower case covers the opening and the pieces.
 func (c *PiecesCaller) validJoinedName(name string) bool {
-	if name == "" || name != filepath.Base(name) || strings.ContainsAny(name, "/\\\x00") || name == piecesRecordName || name == "handover.json" || name == doneName {
+	if name == "" || name != filepath.Base(name) || strings.ContainsAny(name, "/\\\x00") {
 		return false
 	}
-	_, err := c.stage.joinDestination(filepath.Join(c.r.Dir, name))
-	return err == nil
+	for _, reserved := range []string{piecesRecordName, "handover.json", doneName} {
+		if strings.EqualFold(name, reserved) {
+			return false
+		}
+	}
+	for _, spelling := range []string{name, strings.ToLower(name)} {
+		if _, err := c.stage.joinDestination(filepath.Join(c.r.Dir, spelling)); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *PiecesCaller) validRecord() bool {

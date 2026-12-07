@@ -13,7 +13,9 @@ import (
 
 // Run drains eligible work. Failed joins and hand-overs wait for AskRetry or
 // LoadPieces; a stopped delivery retains its outstanding request. A paused
-// capture is never finalized just because Run was called at launch.
+// capture is never finalized just because Run was called at launch. A new
+// hand-over, or a retry of a failed one, goes to folder; an attempt that has
+// asked anything of its own folder keeps to it.
 func (c *PiecesCaller) Run(folder string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -237,7 +239,15 @@ func (c *PiecesCaller) loadDelivery(prepare bool) (*delivery.Delivery, error) {
 	return d, nil
 }
 
+// runDelivery hands delivery the folder Run was given. Delivery keeps an
+// attempt to its own folder once it has asked anything of it, and starts a
+// new one, such as a retry after a failure, in the folder given, once it has
+// cleaned up after the attempt before. The saved folder stands in only when
+// none is given, and for clean-up once the recording is delivered.
 func (c *PiecesCaller) runDelivery(d *delivery.Delivery, folder string) (delivery.Report, error) {
+	if folder != "" && !d.Delivered() {
+		return d.Run(folder, c.opts.Now), nil
+	}
 	origin, err := c.deliveryRecord()
 	if err != nil {
 		return delivery.Report{}, err
