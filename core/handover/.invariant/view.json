@@ -110,6 +110,42 @@
       "label": "Failed: differing-copy limit; last copy removed"
     },
     {
+      "id": "name_freed",
+      "when": {
+        "eq": [
+          {
+            "var": "reason"
+          },
+          "\"nameFreed\""
+        ]
+      },
+      "label": "Failed: taken name disappeared; original kept"
+    },
+    {
+      "id": "copy_gone",
+      "when": {
+        "eq": [
+          {
+            "var": "reason"
+          },
+          "\"copyGone\""
+        ]
+      },
+      "label": "Failed: hidden copy disappeared; original kept"
+    },
+    {
+      "id": "folder_refused",
+      "when": {
+        "eq": [
+          {
+            "var": "reason"
+          },
+          "\"folderRefused\""
+        ]
+      },
+      "label": "Failed: folder permanently refused the step; original kept"
+    },
+    {
       "id": "idle",
       "when": {
         "eq": [
@@ -212,6 +248,42 @@
     }
   ],
   "step": [
+    {
+      "id": "name_freed",
+      "when": {
+        "eq": [
+          {
+            "action": true
+          },
+          "NameFreed"
+        ]
+      },
+      "label": "Folder frees the taken recording name"
+    },
+    {
+      "id": "hidden_removed",
+      "when": {
+        "eq": [
+          {
+            "action": true
+          },
+          "HiddenRemoved"
+        ]
+      },
+      "label": "Folder removes the hidden copy"
+    },
+    {
+      "id": "retry_delivery",
+      "when": {
+        "eq": [
+          {
+            "action": true
+          },
+          "RetryDelivery"
+        ]
+      },
+      "label": "Caller starts a fresh attempt after failure"
+    },
     {
       "id": "crash",
       "when": {

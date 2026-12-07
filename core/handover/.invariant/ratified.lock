@@ -1,15 +1,31 @@
 {
   "ratified": {
     "by": "gitdek",
-    "at": "2026-11-13T23:09:17Z",
-    "issue": 1,
-    "comment": "https://github.com/gitdek/onair/issues/1#issuecomment-6867217748",
-    "proposal": "sha256:f8602fadba837ea6b069fbd60a4e906ac3aa43e36f82609594d02c6fe8a9ab34"
+    "at": "2026-12-06T23:14:27Z",
+    "issue": 16,
+    "comment": "https://github.com/gitdek/onair/issues/16#issuecomment-7466838127",
+    "proposal": "sha256:ba09ae832449ebacf90eb7eea01e9ecaf7549e6ffd46e336a43132ea669f4f4a",
+    "amends": "sha256:f8602fadba837ea6b069fbd60a4e906ac3aa43e36f82609594d02c6fe8a9ab34",
+    "previous": "#1"
   },
   "bounds": {
     "MaxAttempts": "2",
     "MaxCleanupAttempts": "2",
     "MaxDifferences": "2",
+    "OldReasonDifferentCopies": "4",
+    "OldReasonFolderFull": "2",
+    "OldReasonFolderGone": "1",
+    "OldReasonNameConflict": "3",
+    "OldReasonNone": "0",
+    "OldReplyAbsent": "2",
+    "OldReplyDifferent": "4",
+    "OldReplyFolderFull": "7",
+    "OldReplyFolderGone": "6",
+    "OldReplyNone": "0",
+    "OldReplyOk": "1",
+    "OldReplyRemoveFailed": "8",
+    "OldReplySame": "3",
+    "OldReplyTaken": "5",
     "OtherRecording": "\"unrelated.wav\"",
     "Recording": "\"recording.wav\""
   },
@@ -96,7 +112,7 @@
       "name": "FailureKeepsSpool",
       "kind": "invariant",
       "says": "A failed hand-over records its reason and retains the original spool file.",
-      "sha256": "sha256:5c5065e25f6917a16c3b5ec97e179335bac7191a4e10d6c6b7c83e8cef566440"
+      "sha256": "sha256:0841b8e70e442c76bf29dbde7698d0032106fd4671f3200f04bc68d90550c96e"
     },
     {
       "name": "DifferentCopyIsNotPublished",
@@ -126,7 +142,37 @@
       "name": "TypeOK",
       "kind": "invariant",
       "says": "Every state component stays within its declared type and exploration bounds.",
-      "sha256": "sha256:9e05e2211789b91986d90ad6147c0f9e30eda8b2b9dee12f81200310f4bdfbb2"
+      "sha256": "sha256:68bd32cfcfbfbee72698f60d2e23ae28814e581bfc6b3db6702d44f8e8e6b8d0"
+    },
+    {
+      "name": "NewFailuresEndAttempt",
+      "kind": "invariant",
+      "says": "Handling an absent taken name, a missing copy at publication or a permanent folder refusal ends that attempt with its distinct reason, no outstanding request and the original kept.",
+      "sha256": "sha256:93bd162fe7d764ba3580361bb1851e68c6f8479831c6a9171337bc9e1994fd55"
+    },
+    {
+      "name": "HiddenComparisonAnswers",
+      "kind": "invariant",
+      "says": "A hidden-copy comparison answers same or different, including different for an absent copy, unless it reports a folder failure.",
+      "sha256": "sha256:1cdb862fcb184d3a16d03611953638ce234c0c38c68f2e369023d0fa8f10aa1b"
+    },
+    {
+      "name": "RetryClearsVerification",
+      "kind": "invariant",
+      "says": "A new attempt clears previous hidden-copy verification and starts by cleaning any remaining hidden copy before inspecting the final name.",
+      "sha256": "sha256:4c92ddaae0e021876f30c698b2377650aced9ab68d07565daa0d4db11cb11d02"
+    },
+    {
+      "name": "OnlyOwnedComparisons",
+      "kind": "invariant",
+      "says": "Comparison requests in the folder target only the hand-over’s hidden name or recording name.",
+      "sha256": "sha256:b6c6da7127ef32328488dd14530870f9139bedb3b08e97bb7714473929b1008e"
+    },
+    {
+      "name": "PersistedNumbersCompatible",
+      "kind": "invariant",
+      "says": "Every existing reason and answer keeps its v0.1.0 numeric value, and each new value is distinct and greater than every existing value of its kind.",
+      "sha256": "sha256:d2ccd53939abf589846bd7272cffe21212a7ea21a1fef86dfa586f9be53ae2f0"
     },
     {
       "name": "DeliveredByCopy",
@@ -210,7 +256,7 @@
       "name": "IssueProgress",
       "kind": "fairness",
       "says": "If issuing the next saved request is possible repeatedly, the core eventually issues it.",
-      "sha256": "sha256:e78553b29c0e40b1d02caf14efcdf1a7ad74533618fc436a6d825813a7775dfc"
+      "sha256": "sha256:bde9b5790fda61395d39b00ade5037cd2a253066c027499daf28d348dee6e324"
     },
     {
       "name": "ResendProgress",
@@ -222,7 +268,7 @@
       "name": "ConsumeProgress",
       "kind": "fairness",
       "says": "If recording a completed caller result is possible repeatedly, the core eventually records it.",
-      "sha256": "sha256:f446e6c131aab834ba734dce5da1745ba77141dd3eaa0b315b1dee068296205b"
+      "sha256": "sha256:d82cc9955a3383ff0d1f3ea4b9e5e9c49209415b09d34c01e049936401d7a138"
     },
     {
       "name": "RetentionProgress",
@@ -270,6 +316,102 @@
       "says": "Discarding a differing copy mistakenly requests removal of an unrelated file.",
       "expect": "OnlyOwnedNames",
       "sha256": "sha256:f0673af1325c2824a8686c8071b6354ce4b1399b127f22c68d66d16e53afae1b"
+    },
+    {
+      "name": "NameFreedFailure",
+      "kind": "witness",
+      "says": "A taken name can disappear before comparison and end the attempt with the name-freed reason and the original kept.",
+      "sha256": "sha256:0ddd6639c67faf9d369daedb462eb5bb2a2412db90ffcac4820a95d4e16579b7"
+    },
+    {
+      "name": "CopyGoneFailure",
+      "kind": "witness",
+      "says": "A verified hidden copy can disappear before publication and end the attempt with the copy-gone reason and the original kept.",
+      "sha256": "sha256:92accfdee1ca677f200a11ac443598fbb139b1197cc5c2dc5105faa0858be3ac"
+    },
+    {
+      "name": "FolderRefusedFailure",
+      "kind": "witness",
+      "says": "A permanently refused folder step can end the attempt with the folder-refused reason and the original kept.",
+      "sha256": "sha256:496c18295faf9ab548664df09c43a34079f27fee914045c047792c84e53ec190"
+    },
+    {
+      "name": "FolderRefusedAtPublication",
+      "kind": "witness",
+      "says": "Publication can be permanently refused after the hidden copy was found identical, ending the attempt with the folder-refused reason and the original kept.",
+      "sha256": "sha256:e4308458ee3e2dacc647a684153e8cd7b14c906659af0c6d9a48812eef2931c7"
+    },
+    {
+      "name": "MissingHiddenDiffers",
+      "kind": "witness",
+      "says": "A hidden copy can disappear before comparison and be answered as different.",
+      "sha256": "sha256:d5c875eb8b1b077cb47392aeeb81effad0964b667aa233c0b3a97c7bcd1c4ec8"
+    },
+    {
+      "name": "RetryAfterNameFreed",
+      "kind": "witness",
+      "says": "After a name-freed failure the caller can start another attempt by removing the remaining hidden copy with its old verification cleared.",
+      "sha256": "sha256:fdd1ae8b4a9027ea2be40bbcce0ac020d9bac4b1218c86d3b0832418112fc2bc"
+    },
+    {
+      "name": "RetryAfterCopyGone",
+      "kind": "witness",
+      "says": "After a copy-gone failure the caller can start another attempt with no hidden copy and no old verification.",
+      "sha256": "sha256:6ef752bcb017c45465aa42077c0d3db43e18268f89e5a3d5bbc6c807e228b073"
+    },
+    {
+      "name": "RetryAfterFolderRefusal",
+      "kind": "witness",
+      "says": "After a folder-refused failure the caller can start another attempt by cleaning the remaining hidden copy with its old verification cleared.",
+      "sha256": "sha256:9672f9f697c532e198e55dedc744bb67e250b5d7e3e6d263f91d3e80e25c5236"
+    },
+    {
+      "name": "IgnoreFreedName",
+      "kind": "bug",
+      "says": "The core leaves the taken-name comparison outstanding after the caller reports that the name is absent.",
+      "expect": "NewFailuresEndAttempt",
+      "sha256": "sha256:7e2d3dc4c4e5972c0ee183a293deb7832c6e41f1f8084164d38abf7887f17f23",
+      "code_behavior": "current"
+    },
+    {
+      "name": "RejectCopyGone",
+      "kind": "bug",
+      "says": "The core leaves publication outstanding after the caller reports that the hidden copy is gone.",
+      "expect": "NewFailuresEndAttempt",
+      "sha256": "sha256:9b45b72e27b5098b891f920f11564192d0ac63d1eaab1252468a64531678bb7b",
+      "code_behavior": "current"
+    },
+    {
+      "name": "RejectFolderRefusal",
+      "kind": "bug",
+      "says": "The core leaves publication outstanding after the caller reports a permanent folder refusal.",
+      "expect": "NewFailuresEndAttempt",
+      "sha256": "sha256:191080dabd8d6e3b2d953cb5da1205a86a50e52f410d02f3f93e19d4101b3dbf",
+      "code_behavior": "current"
+    },
+    {
+      "name": "FreedNameAsSame",
+      "kind": "bug",
+      "says": "The core counts the hand-over as successful when comparison finds that the taken name is absent.",
+      "expect": "SuccessHasEvidence",
+      "sha256": "sha256:74bcdebeb0147352cdd490b80a9f39a1afc52653b77a72098569d5ac6ecb1698",
+      "code_behavior": "hypothetical"
+    },
+    {
+      "name": "FreedNameAsConflict",
+      "kind": "bug",
+      "says": "The core records a name conflict when comparison finds that the taken name is absent.",
+      "expect": "NewFailuresEndAttempt",
+      "sha256": "sha256:9a424390c69f2b650b12ccb44b1ee5c98ec2dc8fc5f4a139799f18b0611c92d1",
+      "code_behavior": "hypothetical"
+    },
+    {
+      "name": "MissingHiddenAsAbsent",
+      "kind": "bug",
+      "says": "The caller answers a missing hidden-copy comparison as absent instead of different.",
+      "expect": "HiddenComparisonAnswers",
+      "sha256": "sha256:9e2aaa1b1c2e4ef8c7a27e5d0356fc2162244804757c97e807d797a666a8ec48",
+      "code_behavior": "hypothetical"
     }
   ]
 }
