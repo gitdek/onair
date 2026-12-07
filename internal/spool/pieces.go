@@ -132,7 +132,11 @@ func (c *PiecesCaller) PutPiece(media []byte) error {
 	if err := c.save(); err != nil {
 		return err
 	}
-	if err := c.discardNamedPiece(n); err != nil {
+	// The piece is kept, and its report is durable. If letting go of its
+	// hidden evidence fails, the next PutPiece or Run lets go of what is
+	// left, so only an interruption makes this call fail: a host told it
+	// failed would send the piece again, and the join would hold it twice.
+	if err := c.effect("discard-piece", func() error { return c.stage.DiscardPiece(n) }); err != nil && c.halt != nil {
 		return err
 	}
 	if c.kept.StopReason != "" {
