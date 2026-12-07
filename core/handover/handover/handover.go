@@ -32,12 +32,17 @@ const (
 
 type Reason int
 
+// These values are persisted as numbers. Append new reasons after the existing
+// ones so records written by earlier versions keep their meaning.
 const (
 	NoReason Reason = iota
 	FolderGone
 	FolderFull
 	NameConflict
 	DifferentCopies
+	NameFreed
+	CopyGone
+	FolderRefused
 )
 
 type Cleanup int
@@ -74,6 +79,7 @@ const (
 
 type Reply int
 
+// These values are persisted as numbers. New answers must be appended.
 const (
 	NoReply Reply = iota
 	OK
@@ -84,6 +90,8 @@ const (
 	ReplyFolderGone
 	ReplyFolderFull
 	RemoveFailed
+	ReplyCopyGone
+	ReplyFolderRefused
 )
 
 // OperationID is scoped to a recording. The caller durably shares execution and its
@@ -142,7 +150,7 @@ type Path struct {
 // @ ghost
 // @ requires true
 // @ decreases
-// @ pure func deliveryFailed(reply Reply) bool { return reply == ReplyFolderGone || reply == ReplyFolderFull }
+// @ pure func deliveryFailed(phase Phase, reply Reply) bool { return reply == ReplyFolderGone || reply == ReplyFolderFull || reply == ReplyFolderRefused || (phase == InspectTaken && reply == Absent) || (phase == Publish && reply == ReplyCopyGone) }
 
 // @ ghost
 // @ requires true
@@ -317,28 +325,31 @@ func (h Handover) Resend(running bool, wire Request) (request Request, ok bool) 
 
 // validReply rejects results that cannot answer the current phase.
 // @ requires true
-// @ ensures valid == (((phase == Inspect || phase == InspectTaken) && (reply == Absent || reply == Same || reply == Different)) || (phase == Verify && (reply == Same || reply == Different)) || ((phase == Copying || phase == Preclean || phase == Discard) && reply == OK) || (phase == Publish && (reply == OK || reply == Taken)) || (phase == Retention && (reply == OK || reply == RemoveFailed)) || (phase >= Inspect && phase <= Publish && (reply == ReplyFolderGone || reply == ReplyFolderFull)))
+// @ ensures valid == (((phase == Inspect || phase == InspectTaken) && (reply == Absent || reply == Same || reply == Different)) || (phase == Verify && (reply == Same || reply == Different)) || ((phase == Copying || phase == Preclean || phase == Discard) && reply == OK) || (phase == Publish && (reply == OK || reply == Taken || reply == ReplyCopyGone)) || (phase == Retention && (reply == OK || reply == RemoveFailed)) || (phase >= Inspect && phase <= Publish && (reply == ReplyFolderGone || reply == ReplyFolderFull || reply == ReplyFolderRefused)))
 // @ decreases
 // @ pure
 func validReply(phase Phase, reply Reply) (valid bool) {
 	return ((phase == Inspect || phase == InspectTaken) && (reply == Absent || reply == Same || reply == Different)) ||
 		(phase == Verify && (reply == Same || reply == Different)) ||
 		((phase == Copying || phase == Preclean || phase == Discard) && reply == OK) ||
-		(phase == Publish && (reply == OK || reply == Taken)) ||
+		(phase == Publish && (reply == OK || reply == Taken || reply == ReplyCopyGone)) ||
 		(phase == Retention && (reply == OK || reply == RemoveFailed)) ||
-		(phase >= Inspect && phase <= Publish && (reply == ReplyFolderGone || reply == ReplyFolderFull))
+		(phase >= Inspect && phase <= Publish && (reply == ReplyFolderGone || reply == ReplyFolderFull || reply == ReplyFolderRefused))
 }
 
 // Consume records a cached caller result only for the outstanding identity.
 // done and wire describe the caller's delivery of that result. They are inputs,
 // not durable core state. Unknown, premature, and mismatched results are refused.
+// An absent taken name, a missing copy at publication, or a permanent folder
+// refusal ends this attempt. The caller can choose to start a fresh attempt with
+// RetryDelivery; no failed attempt requests removal of the original.
 // @ requires true
 // @ ensures ok == (running && h.Record.Intent != Request{} && wire == h.Record.Intent && done && validReply(h.Record.Phase, reply) && !(h.Record.Phase == Verify && reply == Different && h.Record.Differences >= CounterLimit) && !(h.Record.Phase == Discard && reply == OK && !exhausted(h, reply) && h.Record.Round >= CounterLimit))
 // @ ensures !ok ==> next == h
 // @ ensures next.Recording == h.Recording && next.DifferenceLimit == h.DifferenceLimit
-// @ ensures ok ==> next.Record.Outcome == (h.Record.Phase == Retention ? h.Record.Outcome : ((deliveryFailed(reply) || conflicted(h.Record.Phase, reply) || exhausted(h, reply)) ? Failed : (delivered(h.Record.Phase, reply) ? HandedOver : h.Record.Outcome)))
-// @ ensures ok ==> next.Record.Phase == ((deliveryFailed(reply) || conflicted(h.Record.Phase, reply) || exhausted(h, reply) || delivered(h.Record.Phase, reply) || h.Record.Phase == Retention) ? Terminal : (h.Record.Phase == Inspect ? Copying : (h.Record.Phase == Preclean ? Inspect : (h.Record.Phase == Copying ? Verify : (h.Record.Phase == Verify ? (reply == Same ? Publish : Discard) : (h.Record.Phase == Discard ? Copying : (h.Record.Phase == Publish ? InspectTaken : h.Record.Phase)))))))
-// @ ensures ok ==> next.Record.Reason == (reply == ReplyFolderGone ? FolderGone : (reply == ReplyFolderFull ? FolderFull : (conflicted(h.Record.Phase, reply) ? NameConflict : (exhausted(h, reply) ? DifferentCopies : h.Record.Reason))))
+// @ ensures ok ==> next.Record.Outcome == (h.Record.Phase == Retention ? h.Record.Outcome : ((deliveryFailed(h.Record.Phase, reply) || conflicted(h.Record.Phase, reply) || exhausted(h, reply)) ? Failed : (delivered(h.Record.Phase, reply) ? HandedOver : h.Record.Outcome)))
+// @ ensures ok ==> next.Record.Phase == ((deliveryFailed(h.Record.Phase, reply) || conflicted(h.Record.Phase, reply) || exhausted(h, reply) || delivered(h.Record.Phase, reply) || h.Record.Phase == Retention) ? Terminal : (h.Record.Phase == Inspect ? Copying : (h.Record.Phase == Preclean ? Inspect : (h.Record.Phase == Copying ? Verify : (h.Record.Phase == Verify ? (reply == Same ? Publish : Discard) : (h.Record.Phase == Discard ? Copying : (h.Record.Phase == Publish ? InspectTaken : h.Record.Phase)))))))
+// @ ensures ok ==> next.Record.Reason == (h.Record.Phase == InspectTaken && reply == Absent ? NameFreed : (h.Record.Phase == Publish && reply == ReplyCopyGone ? CopyGone : (reply == ReplyFolderRefused ? FolderRefused : (reply == ReplyFolderGone ? FolderGone : (reply == ReplyFolderFull ? FolderFull : (conflicted(h.Record.Phase, reply) ? NameConflict : (exhausted(h, reply) ? DifferentCopies : h.Record.Reason)))))))
 // @ ensures next.Record.Attempt == h.Record.Attempt
 // @ ensures ok ==> next.Record.Round == (h.Record.Phase == Discard && reply == OK && !exhausted(h, reply) ? h.Record.Round + 1 : h.Record.Round)
 // @ ensures ok ==> next.Record.Differences == (h.Record.Phase == Verify && reply == Different ? h.Record.Differences + 1 : h.Record.Differences)
@@ -354,7 +365,9 @@ func (h Handover) Consume(running bool, wire Request, done bool, reply Reply) (n
 		return next, false
 	}
 	phase := h.Record.Phase
-	failed := reply == ReplyFolderGone || reply == ReplyFolderFull
+	nameFreed := phase == InspectTaken && reply == Absent
+	copyGone := phase == Publish && reply == ReplyCopyGone
+	failed := reply == ReplyFolderGone || reply == ReplyFolderFull || reply == ReplyFolderRefused || nameFreed || copyGone
 	success := ((phase == Inspect || phase == InspectTaken) && reply == Same) || (phase == Publish && reply == OK)
 	conflict := (phase == Inspect || phase == InspectTaken) && reply == Different
 	exhausted := phase == Discard && reply == OK && h.Record.Differences == h.DifferenceLimit
@@ -372,7 +385,13 @@ func (h Handover) Consume(running bool, wire Request, done bool, reply Reply) (n
 			next.Record.Outcome = HandedOver
 		}
 	}
-	if reply == ReplyFolderGone {
+	if nameFreed {
+		next.Record.Reason = NameFreed
+	} else if copyGone {
+		next.Record.Reason = CopyGone
+	} else if reply == ReplyFolderRefused {
+		next.Record.Reason = FolderRefused
+	} else if reply == ReplyFolderGone {
 		next.Record.Reason = FolderGone
 	} else if reply == ReplyFolderFull {
 		next.Record.Reason = FolderFull

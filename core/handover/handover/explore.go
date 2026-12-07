@@ -8,6 +8,21 @@ const (
 	MaxDifferences     = 2
 	Recording          = "recording.wav"
 	OtherRecording     = "unrelated.wav"
+
+	OldReasonNone            = 0
+	OldReasonFolderGone      = 1
+	OldReasonFolderFull      = 2
+	OldReasonNameConflict    = 3
+	OldReasonDifferentCopies = 4
+	OldReplyNone             = 0
+	OldReplyOk               = 1
+	OldReplyAbsent           = 2
+	OldReplySame             = 3
+	OldReplyDifferent        = 4
+	OldReplyTaken            = 5
+	OldReplyFolderGone       = 6
+	OldReplyFolderFull       = 7
+	OldReplyRemoveFailed     = 8
 )
 
 type content int
@@ -83,6 +98,8 @@ func Try(s State, tried func(step string, args []any, next State)) {
 	next := coreResult(s, nextCore, ok)
 	if ok {
 		next.Wire = nextCore.Record.Intent
+		next.Reply = NoReply
+		next.Execution = Request{}
 	}
 	tried("Issue", nil, next)
 
@@ -99,8 +116,8 @@ func Try(s State, tried func(step string, args []any, next State)) {
 	if ok {
 		next.Wire = Request{}
 		next.Caller = callerIdle
-		next.Reply = NoReply
-		next.Execution = Request{}
+		// Keep the last answer as history until Issue replaces it, including
+		// across retries. The core stores neither the execution nor its reply.
 	}
 	tried("Consume", nil, next)
 
@@ -117,7 +134,7 @@ func Try(s State, tried func(step string, args []any, next State)) {
 	}
 	tried("BeginCopy", nil, next)
 
-	for _, result := range []Reply{OK, ReplyFolderGone, ReplyFolderFull} {
+	for _, result := range []Reply{OK, ReplyFolderGone, ReplyFolderFull, ReplyFolderRefused} {
 		for _, contents := range []content{contentSame, contentDifferent, contentPartial} {
 			next = s
 			allowed := (result == OK && (contents == contentSame || contents == contentDifferent)) ||
@@ -132,7 +149,7 @@ func Try(s State, tried func(step string, args []any, next State)) {
 		}
 	}
 
-	for result := NoReply; result <= RemoveFailed; result++ {
+	for result := NoReply; result <= ReplyFolderRefused; result++ {
 		next = s
 		if s.Wire != (Request{}) && s.Wire.Kind != Copy && s.Caller == callerIdle && possibleResult(s, result) {
 			next.Caller = callerDone
@@ -180,6 +197,21 @@ func Try(s State, tried func(step string, args []any, next State)) {
 	}
 
 	next = s
+	if s.Core.Outcome == Active && s.Publications == 0 && s.ForeignContent != contentAbsent &&
+		(s.Core.Phase == Copying || s.Core.Phase == Verify || s.Core.Phase == Discard || s.Core.Phase == Publish || s.Core.Phase == InspectTaken) &&
+		!(s.Caller == callerDone && s.Execution.Kind == CompareNamed && s.Reply == Same) {
+		next.Named = contentAbsent
+		next.ForeignContent = contentAbsent
+	}
+	tried("NameFreed", nil, next)
+
+	next = s
+	if s.Core.Outcome == Active && s.Publications == 0 && s.Hidden != contentAbsent && s.Caller != callerBusy {
+		next.Hidden = contentAbsent
+	}
+	tried("HiddenRemoved", nil, next)
+
+	next = s
 	next.KeepElapsed = true
 	tried("RetentionElapsed", nil, next)
 
@@ -199,14 +231,21 @@ func Try(s State, tried func(step string, args []any, next State)) {
 // possibleResult is solely the caller/environment model. No implementation
 // decision about advancing the hand-over is made here.
 func possibleResult(s State, result Reply) bool {
-	folderFailure := result == ReplyFolderGone || result == ReplyFolderFull
+	folderFailure := result == ReplyFolderGone || result == ReplyFolderFull || result == ReplyFolderRefused
 	switch s.Wire.Kind {
 	case CompareNamed:
 		return result == comparison(s.Named) || folderFailure
 	case CompareHidden:
-		return result == comparison(s.Hidden) || folderFailure
+		// A missing or incomplete hidden copy differs from the original.
+		answer := Different
+		if s.Hidden == contentSame {
+			answer = Same
+		}
+		return result == answer || folderFailure
 	case Rename:
-		return folderFailure || (s.Named == contentAbsent && result == OK) || (s.Named != contentAbsent && result == Taken)
+		return folderFailure || (s.Hidden == contentAbsent && result == ReplyCopyGone) ||
+			(s.Hidden != contentAbsent && s.Named == contentAbsent && result == OK) ||
+			(s.Named != contentAbsent && result == Taken)
 	case RemoveHidden:
 		return result == OK || folderFailure
 	case RemoveSpool:
@@ -239,7 +278,7 @@ func phaseString(p Phase) string {
 }
 
 func replyString(r Reply) string {
-	return [...]string{"none", "ok", "absent", "same", "different", "taken", "folderGone", "folderFull", "removeFailed"}[r]
+	return [...]string{"none", "ok", "absent", "same", "different", "taken", "folderGone", "folderFull", "removeFailed", "copyGone", "folderRefused"}[r]
 }
 
 func abstractRequest(r Request) map[string]any {
@@ -260,7 +299,7 @@ func Abstract(s State) map[string]any {
 	return map[string]any{
 		"outcome":             [...]string{"notStarted", "active", "handedOver", "failed"}[s.Core.Outcome],
 		"phase":               phaseString(s.Core.Phase),
-		"reason":              [...]string{"none", "folderGone", "folderFull", "nameConflict", "differentCopies"}[s.Core.Reason],
+		"reason":              [...]string{"none", "folderGone", "folderFull", "nameConflict", "differentCopies", "nameFreed", "copyGone", "folderRefused"}[s.Core.Reason],
 		"attempt":             s.Core.Attempt,
 		"round":               s.Core.Round,
 		"differences":         s.Core.Differences,
