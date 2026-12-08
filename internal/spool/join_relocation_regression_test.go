@@ -246,3 +246,109 @@ func TestJoinBoundsEndSizedMediaAndRelocatesAbsoluteSamples(t *testing.T) {
 		})
 	}
 }
+
+func TestCaptureJoinGrowsExtendedParentsAndContinuingRuns(t *testing.T) {
+	op := read36(t, filepath.Join("testdata", "writer", "init.mp4"))
+	large := func(kind string, body []byte) []byte {
+		return cat36(u36(1), []byte(kind), q36(uint64(16+len(body))), body)
+	}
+	fragment := func(grown bool) []byte {
+		decode := full36(0, 0, u36(26))
+		if grown {
+			decode = full36(1, 0, q36(1<<33+26))
+		}
+		makeMoof := func(offset uint32) []byte {
+			return large("moof", cat36(box36("mfhd", full36(0, 0, u36(1))),
+				large("traf", cat36(
+					box36("tfhd", full36(0, 0x020018, u36(1), u36(1), u36(2))),
+					box36("tfdt", decode),
+					box36("trun", full36(0, 1, u36(1), u36(offset))),
+					box36("trun", full36(0, 0, u36(1)))))))
+		}
+		header := 8
+		media := cat36(u36(0), []byte("mdat"), []byte("aabb"))
+		if grown {
+			header = 16
+			media = large("mdat", []byte("aabb"))
+		}
+		return cat36(makeMoof(uint32(len(makeMoof(0))+header)), media)
+	}
+	piece := cat36(op, fragment(false))
+	r := recording36(t, op)
+	write36(t, name36(r, 1), piece)
+	dst := filepath.Join(r.Dir, "extended.mp4")
+	report, err := r.Staging(spool.StageOptions{}).PrepareCaptureJoin(dst, []int{1}, []spool.Capture{
+		{FirstPiece: 1, Opening: op, OffsetTicks: 1 << 33, OffsetTimescale: 600},
+	})
+	if err != nil || len(report.Omitted) != 0 || !reflect.DeepEqual(report.DurationsMS, []int{4}) || report.EndTicks != 1<<33+28 || report.EndTimescale != 600 {
+		t.Fatalf("extended parents: %+v, %v", report, err)
+	}
+	if !bytes.Equal(read36(t, hidden36(dst)), cat36(op, fragment(true))) || !bytes.Equal(read36(t, name36(r, 1)), piece) {
+		t.Fatal("growth changed continuing sample addresses or the original")
+	}
+	absent36(t, dst)
+}
+
+func TestCaptureJoinOmittedFinalTimingSetsNextCaptureOffset(t *testing.T) {
+	op := read36(t, filepath.Join("testdata", "writer", "init.mp4"))
+	fragment := func(decode uint64) []byte {
+		makeMoof := func(offset uint32) []byte {
+			return box36("moof", box36("mfhd", full36(0, 0, u36(1))),
+				box36("traf",
+					box36("tfhd", full36(0, 0x02001a, u36(1), u36(1), u36(125), u36(4))),
+					box36("tfdt", full36(1, 0, q36(decode))),
+					box36("trun", full36(0, 1, u36(1), u36(offset)))))
+		}
+		return cat36(makeMoof(uint32(len(makeMoof(0))+8)), box36("mdat", []byte("abcd")))
+	}
+	for _, defect := range []string{"opening timestamp", "longer movie", "sample description"} {
+		t.Run(defect, func(t *testing.T) {
+			first := cat36(op, fragment(26))
+			last := cat36(op, fragment(9000))
+			switch defect {
+			case "opening timestamp":
+				at := bytes.Index(last, []byte("mvhd")) + 8
+				last[at] ^= 1
+			case "longer movie":
+				at := bytes.Index(last, []byte("moov")) - 4
+				size := binary.BigEndian.Uint32(last[at:])
+				end := at + int(size)
+				last = cat36(last[:end], box36("free"), last[end:])
+				binary.BigEndian.PutUint32(last[at:], size+8)
+			case "sample description":
+				at := bytes.Index(last, []byte("tfhd")) + 12
+				binary.BigEndian.PutUint32(last[at:], 2)
+			}
+			r := recording36(t, op)
+			write36(t, name36(r, 1), first)
+			write36(t, name36(r, 2), last)
+			write36(t, name36(r, 3), first)
+			s := r.Staging(spool.StageOptions{})
+			captures := []spool.Capture{{FirstPiece: 1, Opening: op, OffsetTicks: 1, OffsetTimescale: 8}}
+			dst := filepath.Join(r.Dir, "omitted-end.mp4")
+			report, err := s.PrepareCaptureJoin(dst, []int{1, 2}, captures)
+			if err != nil || !reflect.DeepEqual(report.Omitted, []int{2}) || !reflect.DeepEqual(report.DurationsMS, []int{209, 209}) || report.EndTicks != 9200 || report.EndTimescale != 600 {
+				t.Fatalf("omitted final piece lost its endpoint: %+v, %v", report, err)
+			}
+			if !bytes.Equal(read36(t, hidden36(dst)), cat36(op, fragment(101))) {
+				t.Fatal("omitted final piece was copied")
+			}
+			absent36(t, dst)
+			// The caller adds a measured eighth of a second to that endpoint.
+			captures = append(captures, spool.Capture{FirstPiece: 3, Opening: op,
+				OffsetTicks: report.EndTicks*8 + uint64(report.EndTimescale), OffsetTimescale: report.EndTimescale * 8})
+			next := filepath.Join(r.Dir, "later-capture.mp4")
+			report, err = s.PrepareCaptureJoin(next, []int{1, 2, 3}, captures)
+			if err != nil || !reflect.DeepEqual(report.Omitted, []int{2}) || !reflect.DeepEqual(report.DurationsMS, []int{209, 209, 209}) || report.EndTicks != 9426 || report.EndTimescale != 600 {
+				t.Fatalf("later capture lost the omitted gap: %+v, %v", report, err)
+			}
+			if !bytes.Equal(read36(t, hidden36(next)), cat36(op, fragment(101), fragment(9301))) {
+				t.Fatal("later capture did not retain the caller's full gap")
+			}
+			absent36(t, next)
+			if !bytes.Equal(read36(t, name36(r, 1)), first) || !bytes.Equal(read36(t, name36(r, 2)), last) || !bytes.Equal(read36(t, name36(r, 3)), first) {
+				t.Fatal("preparation changed original pieces")
+			}
+		})
+	}
+}
