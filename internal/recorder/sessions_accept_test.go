@@ -122,6 +122,7 @@ type options45 struct {
 	Pieces    func(int, string) spool.PiecesOptions
 	Finish    func(int, func() error) error
 	Boundary  func(string) error
+	FreeSpace func(string) (int64, error)
 }
 type snapshot45 struct {
 	Core        session.Session
@@ -198,6 +199,9 @@ func adapt45(t *testing.T, from reflect.Value, to reflect.Type) reflect.Value {
 
 func openSessions45(t *testing.T, root string, opts options45) (*driver45, error) {
 	t.Helper()
+	if opts.FreeSpace == nil {
+		opts.FreeSpace = ampleSpace
+	}
 	host := New(nil, Config{}, root, "", "", nil)
 	method := reflect.ValueOf(host).MethodByName("OpenSessions")
 	if !method.IsValid() {

@@ -1,6 +1,7 @@
 package recorder
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -271,7 +272,14 @@ func (a *App) Event(event Event, message string) {
 		if again {
 			c, context := a.asked, a.sessionContext()
 			a.mu.Unlock()
-			_ = d.configure(t, c, context, true)
+			if err := d.configure(t, c, context, true); errors.Is(err, errDiskCaptureClosed) {
+				a.mu.Lock()
+				if a.token == t {
+					a.state, a.token, a.note = idle, SessionToken{}, ""
+					a.show()
+				}
+				a.mu.Unlock()
+			}
 			return
 		}
 		event = Failed
@@ -371,6 +379,10 @@ func (a *App) sessionNotice(n SessionNotice) {
 			a.note = ""
 		}
 		a.handed = n.Text
+	case "automatic-stop":
+		if a.token.ID == n.ID {
+			a.note = n.Text
+		}
 	default:
 		a.note = n.Text
 	}

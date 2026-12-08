@@ -134,11 +134,16 @@ func withMicrophone(t *testing.T) *fixture {
 // newApp is a fresh process over the same directories.
 func (f *fixture) newApp() *App {
 	app := New(f.edge, f.config, f.spool, f.out, f.settings, func() time.Time { f.at = f.at.Add(time.Second); return f.at })
+	if err := app.SetFreeSpaceReader(ampleSpace); err != nil {
+		f.t.Fatal(err)
+	}
 	// Launch maintenance may outlive a test's last capture assertion. Drain
 	// each App before TempDir removes files its worker still owns.
 	f.t.Cleanup(func() { f.idle(app) })
 	return app
 }
+
+func ampleSpace(string) (int64, error) { return 100_000_000_000, nil }
 
 // idle waits for the join that follows a recording's end, and for the
 // hand-overs under way.

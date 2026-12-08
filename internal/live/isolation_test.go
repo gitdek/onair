@@ -60,6 +60,9 @@ func session(t *testing.T, wrap func(recorder.Edge) recorder.Edge, trouble func(
 	clock := time.Date(2026, 11, 14, 15, 0, 0, 0, time.UTC)
 	now := func() time.Time { mu.Lock(); defer mu.Unlock(); clock = clock.Add(time.Second); return clock }
 	app := recorder.New(wrap(log), recorder.Config{PieceSeconds: 4, Microphone: true}, filepath.Join(dir, "spool"), filepath.Join(dir, "out"), filepath.Join(dir, "settings.json"), now)
+	if err := app.SetFreeSpaceReader(func(string) (int64, error) { return 100_000_000_000, nil }); err != nil {
+		t.Fatal(err)
+	}
 	// Every call the recorder takes returns at once, whatever the live
 	// side is doing.
 	do := func(what string, call func()) {
@@ -292,6 +295,9 @@ func TestTheTapTellsTheLiveSideWhatTheRecorderDoes(t *testing.T) {
 	c := Start(fast, &fakeArchive{answer: func(context.Context, string) (Found, error) { return Found{}, nil }}, screen, time.Now, nil, nil)
 	dir := t.TempDir()
 	app := recorder.New(Tap(&edgeLog{dir: dir}, c), recorder.Config{PieceSeconds: 4}, filepath.Join(dir, "spool"), filepath.Join(dir, "out"), filepath.Join(dir, "settings.json"), time.Now)
+	if err := app.SetFreeSpaceReader(func(string) (int64, error) { return 100_000_000_000, nil }); err != nil {
+		t.Fatal(err)
+	}
 	app.Displays([]recorder.Display{{ID: "d1", Name: "Built-in", Width: 1512, Height: 982, Main: true}, {ID: "d2", Name: "Studio", Width: 2560, Height: 1440}})
 	app.PickDisplay("d2")
 	app.Menu(recorder.ToggleLive)
