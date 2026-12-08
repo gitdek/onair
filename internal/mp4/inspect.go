@@ -16,6 +16,11 @@ import (
 // fallback. No file is written, so callers can inspect before staging bytes.
 func Inspect(r io.Reader, opening []byte) (int, error) {
 	data, readErr := io.ReadAll(r)
+	duration, err := inspectPiece(data, opening)
+	return duration, errors.Join(readErr, err)
+}
+
+func inspectPiece(data, opening []byte) (int, error) {
 	s := pieceInspection{tracks: map[uint32]*inspectionTrack{}}
 	var err error
 	if len(opening) == 0 || !bytes.HasPrefix(data, opening) {
@@ -31,10 +36,14 @@ func Inspect(r io.Reader, opening []byte) (int, error) {
 		body := data[b.body:b.end]
 		switch b.kind {
 		case "moov":
-			if movie || fragments || b.end > int64(len(opening)) {
+			if movie || fragments {
 				err = errors.Join(err, errors.New("movie box is outside the opening or repeated"))
 				continue
 			}
+			if b.end > int64(len(opening)) {
+				err = errors.Join(err, errors.New("movie box is outside the opening"))
+			}
+			// A mismatched opening still supplies this piece's own timing.
 			movie = true
 			err = errors.Join(err, inspectStructure(body, 0), s.movie(body))
 		case "moof":
@@ -72,7 +81,7 @@ func Inspect(r io.Reader, opening []byte) (int, error) {
 		}
 	}
 	duration, durationErr := s.milliseconds()
-	return duration, errors.Join(readErr, err, durationErr)
+	return duration, errors.Join(err, durationErr)
 }
 
 // FragmentForJoin prepares the media of a piece already accepted by Inspect.
@@ -196,7 +205,9 @@ func (s *pieceInspection) relocateFragment(body []byte, start uint64, move func(
 
 type inspectionTrack struct {
 	scale, duration, size uint32
+	description           uint32
 	ticks                 uint64
+	timingBad             bool
 }
 
 type sampleExtent struct{ start, end uint64 }
@@ -296,6 +307,7 @@ func (s *pieceInspection) movie(body []byte) error {
 				return fmt.Errorf("invalid or repeated defaults for track %d", id)
 			}
 			seen[id] = true
+			t.description = binary.BigEndian.Uint32(trex[8:])
 			t.duration = binary.BigEndian.Uint32(trex[12:])
 			t.size = binary.BigEndian.Uint32(trex[16:])
 		}
@@ -323,6 +335,7 @@ type fragmentDefaults struct {
 	track          *inspectionTrack
 	base           uint64
 	duration, size uint32
+	description    uint32
 	empty          bool
 }
 
@@ -399,6 +412,7 @@ func (s *pieceInspection) defaults(data []byte, start, implicit uint64) (fragmen
 		return d, fmt.Errorf("fragment for unknown track %d", id)
 	}
 	d.base, d.duration, d.size = implicit, d.track.duration, d.track.size
+	d.description = d.track.description
 	d.empty = flags&0x010000 != 0
 	if flags&0x020000 != 0 {
 		d.base = start
@@ -417,6 +431,8 @@ func (s *pieceInspection) defaults(data []byte, start, implicit uint64) (fragmen
 		switch option.flag {
 		case 1:
 			d.base = binary.BigEndian.Uint64(data[at:])
+		case 2:
+			d.description = binary.BigEndian.Uint32(data[at:])
 		case 8:
 			d.duration = binary.BigEndian.Uint32(data[at:])
 		case 16:
@@ -432,10 +448,12 @@ func (s *pieceInspection) defaults(data []byte, start, implicit uint64) (fragmen
 
 func (s *pieceInspection) run(data []byte, d fragmentDefaults, previous uint64) (uint64, error) {
 	if len(data) < 8 || data[0] > 1 {
+		d.track.timingBad = true
 		return previous, errors.New("invalid trun box")
 	}
 	flags := binary.BigEndian.Uint32(data[:4]) & 0xffffff
 	if flags & ^uint32(0xf05) != 0 || flags&0x404 == 0x404 {
+		d.track.timingBad = true
 		return previous, errors.New("invalid trun flags")
 	}
 	count := uint64(binary.BigEndian.Uint32(data[4:]))
@@ -444,6 +462,7 @@ func (s *pieceInspection) run(data []byte, d fragmentDefaults, previous uint64) 
 	var result error
 	if flags&1 != 0 {
 		if len(data)-at < 4 {
+			d.track.timingBad = true
 			return previous, errors.New("trun offset is cut short")
 		}
 		offset := int64(int32(binary.BigEndian.Uint32(data[at:])))
@@ -470,6 +489,7 @@ func (s *pieceInspection) run(data []byte, d fragmentDefaults, previous uint64) 
 		}
 	}
 	if at > len(data) || count*uint64(width) != uint64(len(data)-at) {
+		d.track.timingBad = true
 		return previous, errors.New("trun sample fields don't fit its count")
 	}
 	ticks, size := count*uint64(d.duration), count*uint64(d.size)
@@ -500,11 +520,13 @@ func (s *pieceInspection) run(data []byte, d fragmentDefaults, previous uint64) 
 		}
 	}
 	if ticks > ^uint64(0)-d.track.ticks {
+		d.track.timingBad = true
 		result = errors.Join(result, errors.New("track duration overflows"))
 	} else {
 		d.track.ticks += ticks
 	}
 	if d.empty && count != 0 {
+		d.track.timingBad = true
 		result = errors.Join(result, errors.New("empty track fragment declares samples"))
 	}
 	if size > ^uint64(0)-start {

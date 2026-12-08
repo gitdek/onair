@@ -234,3 +234,273 @@ func TestFragmentForJoinRelocatesEveryAbsoluteBaseIn64Bits(t *testing.T) {
 		t.Fatal("overflowing relocation succeeded")
 	}
 }
+
+func captureWriterOpening(t *testing.T) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "spool", "testdata", "writer", "init.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestCaptureOpeningKeepsEditsAndCodecSetup(t *testing.T) {
+	op := captureWriterOpening(t)
+	// The original writer has no edit list. Add one to a derived opening so
+	// compatibility also checks priming that a later writer may put there.
+	moov := bytes.Index(op, []byte("moov")) - 4
+	trak := bytes.Index(op, []byte("trak")) - 4
+	trackSize := binary.BigEndian.Uint32(op[trak:])
+	end := trak + int(trackSize)
+	edit := mkbox("edts", mkbox("elst", full(0, u32(1), u32(0), u32(2112), u32(0x10000))))
+	op = join(op[:end], edit, op[end:])
+	binary.BigEndian.PutUint32(op[trak:], trackSize+uint32(len(edit)))
+	binary.BigEndian.PutUint32(op[moov:], binary.BigEndian.Uint32(op[moov:])+uint32(len(edit)))
+	canonical, err := ParseCaptureOpening(op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equivalent := bytes.Clone(op)
+	for _, kind := range []string{"mvhd", "tkhd", "mdhd"} {
+		for at := 0; at < len(equivalent); {
+			i := bytes.Index(equivalent[at:], []byte(kind))
+			if i < 0 {
+				break
+			}
+			at += i + 4
+			equivalent[at+4] ^= 1 // creation metadata, in either version
+		}
+	}
+	equivalent = append(equivalent, mkbox("free", []byte("independent padding"))...)
+	other, err := ParseCaptureOpening(equivalent)
+	if err != nil || !canonical.Compatible(other) {
+		t.Fatalf("metadata-only opening: %v", err)
+	}
+	for _, kind := range []string{"elst", "avcC", "esds", "trex"} {
+		changed := bytes.Clone(op)
+		at := bytes.Index(changed, []byte(kind))
+		if at < 4 {
+			t.Fatalf("writer opening lacks %s", kind)
+		}
+		end := at - 4 + int(binary.BigEndian.Uint32(changed[at-4:]))
+		changed[end-1] ^= 1
+		other, err := ParseCaptureOpening(changed)
+		if err == nil && canonical.Compatible(other) {
+			t.Fatalf("changed %s setup was compatible", kind)
+		}
+	}
+}
+
+func TestCaptureTimingSurvivesBoundsAndUntransformableIndex(t *testing.T) {
+	op := captureWriterOpening(t)
+	opening, err := ParseCaptureOpening(op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := join(op, inspectSample(125, 4, 0, []byte("abcd")))
+	badOffset := bytes.Clone(good)
+	at := bytes.Index(badOffset, []byte("trun")) + 12
+	binary.BigEndian.PutUint32(badOffset[at:], 0x80000000)
+	for _, piece := range [][]byte{badOffset, join(good, mkbox("sidx", make([]byte, 24)))} {
+		r, err := opening.PrepareFragment(piece, MediaTime{1, 8}, uint64(len(op)))
+		if err == nil || r.Data != nil || r.DurationMS != 209 || r.End != (MediaTime{9000000200, 600}) {
+			t.Fatalf("unusable media lost its exact timing: %+v, %v", r, err)
+		}
+	}
+	unknown := join(op, inspectSample(0, 4, 0, []byte("abcd")))
+	r, err := opening.PrepareFragment(unknown, MediaTime{0, 1}, uint64(len(op)))
+	if err != nil || r.DurationMS != 4000 || r.End.Timescale != 0 || len(r.Data) == 0 {
+		t.Fatalf("unknown duration invented an endpoint or lost readable media: %+v, %v", r, err)
+	}
+}
+
+func TestCaptureExactTimeAtArithmeticLimits(t *testing.T) {
+	for _, c := range []struct {
+		time  MediaTime
+		scale uint32
+		want  uint64
+	}{
+		{MediaTime{^uint64(0), 1}, 1, ^uint64(0)},
+		{MediaTime{^uint64(0), ^uint32(0)}, ^uint32(0), ^uint64(0)},
+		{MediaTime{1, 48000}, 600, 1},
+	} {
+		if got, err := c.time.inScale(c.scale); err != nil || got != c.want {
+			t.Fatalf("%+v at %d: %d, %v", c.time, c.scale, got, err)
+		}
+	}
+	if _, err := (MediaTime{^uint64(0), 1}).inScale(2); err == nil {
+		t.Fatal("offset multiplication wrapped")
+	}
+	a := MediaTime{^uint64(0), ^uint32(0) - 1}
+	b := MediaTime{^uint64(0), ^uint32(0)}
+	if !a.After(b) || b.After(a) || a.After(a) || (MediaTime{}).After(a) {
+		t.Fatal("endpoint comparison rounded or overflowed")
+	}
+}
+
+func TestCaptureOpeningRejectsEndSizedCanonicalPadding(t *testing.T) {
+	op := join(captureWriterOpening(t), u32(0), []byte("free"), []byte("padding"))
+	if _, err := ParseCaptureOpening(op); err == nil {
+		t.Fatal("canonical end-sized padding would swallow every appended capture")
+	}
+}
+
+func TestCaptureAbsoluteBaseBeforeRemovedOpening(t *testing.T) {
+	canonical := captureWriterOpening(t)
+	op := join(canonical, mkbox("free", make([]byte, 400)))
+	opening, err := ParseCaptureOpening(op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fragment := func(offset uint32) []byte {
+		return inspectFragment(inspectFull(1|8|16, u32(1), u64(0), u32(125), u32(4)),
+			mkbox("trun", inspectFull(1, u32(1), u32(offset))))
+	}
+	length := len(fragment(0))
+	piece := join(op, fragment(uint32(len(op)+length+8)), mkbox("mdat", []byte("abcd")))
+	r, err := opening.PrepareFragment(piece, MediaTime{0, 1}, uint64(len(canonical)))
+	want := join(fragment(uint32(len(canonical)+length+8)), mkbox("mdat", []byte("abcd")))
+	if err != nil || !bytes.Equal(r.Data, want) {
+		t.Fatalf("absolute base in the removed opening was not rebased: %v", err)
+	}
+	if _, err := Inspect(bytes.NewReader(join(canonical, r.Data)), canonical); err != nil {
+		t.Fatalf("rebased sample bounds: %v", err)
+	}
+}
+
+func TestCaptureOpeningMismatchKeepsOwnEndpoint(t *testing.T) {
+	op := captureWriterOpening(t)
+	opening, err := ParseCaptureOpening(op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, changedScale := range []bool{false, true} {
+		own := bytes.Clone(op)
+		at := bytes.Index(own, []byte("mvhd")) + 8
+		own[at] ^= 1
+		scale, duration := uint32(600), 209
+		if changedScale {
+			at := bytes.Index(own, []byte("mdhd")) + 4
+			skip := 12
+			if own[at] == 1 {
+				skip = 20
+			}
+			scale, duration = 300, 417
+			binary.BigEndian.PutUint32(own[at+skip:], scale)
+		}
+		for _, padding := range []string{"none", "after movie", "inside movie"} {
+			padded := own
+			switch padding {
+			case "after movie":
+				padded = join(own, mkbox("free", []byte("different opening length")))
+			case "inside movie":
+				at := bytes.Index(own, []byte("moov")) - 4
+				size := binary.BigEndian.Uint32(own[at:])
+				end := at + int(size)
+				padded = join(own[:end], mkbox("free"), own[end:])
+				binary.BigEndian.PutUint32(padded[at:], size+8)
+			}
+			piece := join(padded, inspectSample(125, 4, 0, []byte("abcd")))
+			if got, err := Inspect(bytes.NewReader(piece), padded); err != nil || got != duration {
+				t.Fatalf("own opening with %s padding at scale %d: %d, %v", padding, scale, got, err)
+			}
+			if got, err := Inspect(bytes.NewReader(piece), op); err == nil || got != duration {
+				t.Fatalf("mismatched opening with %s padding at scale %d lost duration: %d, %v", padding, scale, got, err)
+			}
+			r, err := opening.PrepareFragment(piece, MediaTime{1, 1}, uint64(len(op)))
+			want := MediaTime{9000000125 + uint64(scale), scale}
+			if err == nil || r.Data != nil || r.DurationMS != duration || r.End != want {
+				t.Fatalf("mismatched opening with %s padding at scale %d lost its own timing: %+v, %v", padding, scale, r, err)
+			}
+		}
+	}
+}
+
+func TestCaptureEffectiveSampleDescription(t *testing.T) {
+	for _, c := range []struct {
+		name                       string
+		count, inherited, explicit uint32
+		override, valid            bool
+	}{
+		{"inherited first", 1, 1, 0, false, true},
+		{"inherited zero", 1, 0, 0, false, false},
+		{"inherited past end", 1, 2, 0, false, false},
+		{"explicit first overrides invalid default", 1, 2, 1, true, true},
+		{"explicit zero", 1, 1, 0, true, false},
+		{"explicit past end", 1, 1, 2, true, false},
+		{"explicit maximum", 1, 1, ^uint32(0), true, false},
+		{"inherited second", 2, 2, 0, false, true},
+		{"explicit second", 2, 1, 2, true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			op := captureWriterOpening(t)
+			if c.count == 2 {
+				at := bytes.Index(op, []byte("stsd")) - 4
+				end := at + int(binary.BigEndian.Uint32(op[at:]))
+				entry := bytes.Clone(op[at+16 : end])
+				binary.BigEndian.PutUint32(op[at+12:], 2)
+				for _, kind := range []string{"moov", "trak", "mdia", "minf", "stbl", "stsd"} {
+					at := bytes.Index(op, []byte(kind)) - 4
+					binary.BigEndian.PutUint32(op[at:], binary.BigEndian.Uint32(op[at:])+uint32(len(entry)))
+				}
+				op = join(op[:end], entry, op[end:])
+			}
+			at := bytes.Index(op, []byte("trex")) + 12
+			binary.BigEndian.PutUint32(op[at:], c.inherited)
+			opening, err := ParseCaptureOpening(op)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, absolute := range []bool{false, true} {
+				flags, fields := uint32(0x020018), u32(1)
+				if absolute {
+					flags = 0x19
+					fields = join(fields, u64(uint64(len(op))))
+				}
+				if c.override {
+					flags |= 2
+					fields = join(fields, u32(c.explicit))
+				}
+				tfhd := inspectFull(flags, fields, u32(125), u32(4))
+				fragment := func(offset uint32) []byte {
+					return inspectFragment(tfhd, mkbox("trun", inspectFull(1, u32(1), u32(offset))))
+				}
+				piece := join(op, fragment(uint32(len(fragment(0))+8)), mkbox("mdat", []byte("abcd")))
+				r, err := opening.PrepareFragment(piece, MediaTime{1, 8}, uint64(len(op)))
+				if (err == nil) != c.valid || (len(r.Data) != 0) != c.valid || r.DurationMS != 209 || r.End != (MediaTime{9000000200, 600}) {
+					t.Fatalf("absolute=%v: sample description validation lost timing: %+v, %v", absolute, r, err)
+				}
+			}
+		})
+	}
+}
+
+func TestCaptureWriterAudioDescriptionIsChecked(t *testing.T) {
+	op := captureWriterOpening(t)
+	opening, err := ParseCaptureOpening(op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	piece, err := os.ReadFile(filepath.Join("..", "spool", "testdata", "writer", "piece-000001.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := opening.PrepareFragment(piece, MediaTime{0, 1}, uint64(len(op)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := bytes.LastIndex(piece, []byte("tfhd")) + 4
+	flags := binary.BigEndian.Uint32(piece[at:])
+	if binary.BigEndian.Uint32(piece[at+4:]) != 2 || flags&2 == 0 {
+		t.Fatal("writer fixture must have an explicit audio sample description")
+	}
+	at += 8
+	if flags&1 != 0 {
+		at += 8
+	}
+	binary.BigEndian.PutUint32(piece[at:], 2)
+	after, err := opening.PrepareFragment(piece, MediaTime{0, 1}, uint64(len(op)))
+	if err == nil || after.Data != nil || after.DurationMS != 2006 || after.End != before.End || after.End.Timescale == 0 {
+		t.Fatalf("invalid audio description was accepted or lost timing: %+v, %v; before %+v", after, err, before)
+	}
+}

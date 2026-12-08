@@ -131,15 +131,8 @@ func (s *Stager) PrepareJoin(dst string, inventory []int) (JoinPreparation, erro
 	if err != nil {
 		return report, err
 	}
-	previous := 0
-	for _, n := range inventory {
-		if n <= previous {
-			return report, errors.New("join inventory must be positive and strictly increasing")
-		}
-		previous = n
-	}
-	if len(inventory) == 0 {
-		return report, errors.New("nothing to join: no pieces requested")
+	if err := joinInventory(inventory); err != nil {
+		return report, err
 	}
 	opening, err := os.ReadFile(filepath.Join(s.r.Dir, openingName))
 	if err != nil {
@@ -179,6 +172,20 @@ func (s *Stager) PrepareJoin(dst string, inventory []int) (JoinPreparation, erro
 		return nil
 	})
 	return report, err
+}
+
+func joinInventory(inventory []int) error {
+	previous := 0
+	for _, n := range inventory {
+		if n <= previous {
+			return errors.New("join inventory must be positive and strictly increasing")
+		}
+		previous = n
+	}
+	if len(inventory) == 0 {
+		return errors.New("nothing to join: no pieces requested")
+	}
+	return nil
 }
 
 // PublishJoin gives a prepared join its name, retaining its hidden hard link.

@@ -169,3 +169,24 @@ func TestStagingJoinNamesAndSuppliedDirectorySpelling(t *testing.T) {
 		t.Fatal("directory spelling prevented a flushed join")
 	}
 }
+
+func TestCaptureJoinNoTimingDoesNotInventEndpoint(t *testing.T) {
+	r, opening, _ := stagedWriterRecording(t)
+	if err := os.WriteFile(filepath.Join(r.Dir, pieceName(2)), []byte("broken media"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := r.Staging(StageOptions{})
+	dst := filepath.Join(r.Dir, "no-timing.mp4")
+	report, err := s.PrepareCaptureJoin(dst, []int{1, 2}, []Capture{
+		{FirstPiece: 1, Opening: opening, OffsetTicks: 100, OffsetTimescale: 1},
+	})
+	if err == nil || !reflect.DeepEqual(report.Omitted, []int{1, 2}) || !reflect.DeepEqual(report.DurationsMS, []int{4000, 4000}) || report.EndTimescale != 0 || report.EndTicks != 0 {
+		t.Fatalf("unusable input invented media time: %+v, %v", report, err)
+	}
+	if _, err := os.Lstat(dst); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed join published: %v", err)
+	}
+	if err := s.DiscardJoin(dst); err != nil {
+		t.Fatal(err)
+	}
+}
