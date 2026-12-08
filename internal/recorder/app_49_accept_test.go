@@ -155,6 +155,7 @@ func (p *rig49) time(at time.Time) { p.mu.Lock(); p.at = at; p.mu.Unlock() }
 func (p *rig49) fresh() {
 	p.edge = &edge49{}
 	p.app = New(p.edge, p.config, p.root, p.out, p.settings, p.clock)
+	must45(p.t, p.app.SetFreeSpaceReader(ampleSpace))
 	p.mu.Lock()
 	p.notices = nil
 	p.mu.Unlock()

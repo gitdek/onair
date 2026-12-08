@@ -32,13 +32,31 @@ func (d *SessionDriver) start(c Config, context string) (int, error) {
 		d.mu.Unlock()
 		return 0, errors.New("the session identity space is exhausted")
 	}
-	if menu, refused := d.core.RefuseStart(id); refused {
+	if d.core.Control.Capture.ID != 0 {
+		menu, _ := d.core.RefuseStart(id)
 		err := d.save()
 		d.mu.Unlock()
 		if err == nil {
 			err = d.display(SessionNotice{ID: menu.ID, Kind: "refused", Text: "On Air is already recording. Stop it before starting another."})
 		}
 		return 0, errors.Join(errors.New("On Air is already recording"), err)
+	}
+	check := d.startCheck
+	guard := newDiskGuard(d.root, d.opts.FreeSpace)
+	d.mu.Unlock()
+	decision, ran := guard.start()
+	d.mu.Lock()
+	if err := d.failed(); err != nil {
+		d.mu.Unlock()
+		return 0, err
+	}
+	if d.quitting || check != d.startCheck || id != d.kept.NextID || d.core.Control.Capture.ID != 0 {
+		d.mu.Unlock()
+		return 0, errors.New("Start was cancelled or another recording started")
+	}
+	if !ran || !decision.Allowed {
+		d.mu.Unlock()
+		return 0, diskStartRefusal(decision)
 	}
 	name := at.Format("2006-01-02 15.04.05")
 	if !d.integrated {
@@ -57,6 +75,7 @@ func (d *SessionDriver) start(c Config, context string) (int, error) {
 		return 0, errors.New("the session core refused Start")
 	}
 	d.kept.NextID++
+	d.disk = guard
 	d.kept.Contexts[id] = context
 	d.kept.Directories[id], d.kept.Selections[id], d.kept.Creating[id] = dir, c, true
 	d.preflight, d.preflightSent = d.opts.Preflight != nil, false
@@ -153,6 +172,7 @@ func (d *SessionDriver) Ready(t SessionToken, refusal error) error {
 			d.mu.Unlock()
 			return d.fail(errors.New("the session core refused preflight finality"))
 		}
+		d.endDisk()
 	}
 	err := d.save()
 	if err == nil {
@@ -166,16 +186,20 @@ func (d *SessionDriver) Ready(t SessionToken, refusal error) error {
 }
 
 func (d *SessionDriver) Stop(id int, reason string) error {
-	return d.stop(id, reason, false)
+	return d.stop(id, reason, false, SessionToken{})
 }
 
-func (d *SessionDriver) Quit() error { return d.stop(0, "", true) }
+func (d *SessionDriver) Quit() error { return d.stop(0, "", true, SessionToken{}) }
 
-func (d *SessionDriver) stop(id int, reason string, quit bool) error {
+func (d *SessionDriver) stop(id int, reason string, quit bool, owner SessionToken) error {
 	d.mu.Lock()
 	if err := d.failed(); err != nil {
 		d.mu.Unlock()
 		return err
+	}
+	if owner.ID != 0 && !d.owns(owner) {
+		d.mu.Unlock()
+		return nil
 	}
 	if id < 0 || id > sessionCapacity {
 		d.mu.Unlock()
@@ -184,6 +208,7 @@ func (d *SessionDriver) stop(id int, reason string, quit bool) error {
 	if quit {
 		d.quitting = true
 	}
+	d.startCheck++
 	handle := 0
 	if id > 0 && session.IsRunning(d.core.Records[id-1]) && reason != "" {
 		d.addReason(id, reason)
@@ -201,6 +226,7 @@ func (d *SessionDriver) stop(id int, reason string, quit bool) error {
 			// permanent close for this accepted, cancelled request.
 			d.addReason(c.ID, "Preflight was cancelled before capture started.")
 			d.core.CaptureFailed(c.ID, c.ID)
+			d.endDisk()
 			d.preflight = false
 		} else {
 			d.core.RequestStop(c.ID)
@@ -247,6 +273,9 @@ func (d *SessionDriver) Report(t SessionToken, event Event, words string) error 
 	switch event {
 	case Started:
 		_, ok = d.core.CaptureStarted(t.ID)
+		if ok && d.disk != nil {
+			d.disk.started()
+		}
 	case Finished, Failed:
 		if c.Mode == session.StartMode {
 			if words == "" {
@@ -263,6 +292,9 @@ func (d *SessionDriver) Report(t SessionToken, event Event, words string) error 
 	if !ok {
 		d.mu.Unlock()
 		return nil
+	}
+	if d.core.Control.Capture.ID == 0 {
+		d.endDisk()
 	}
 	d.addReason(t.ID, words)
 	err := d.save()
@@ -290,6 +322,7 @@ func (d *SessionDriver) Segment(t SessionToken, opening bool, data []byte) error
 		return nil
 	}
 	h := d.handles[d.kept.Directories[t.ID]]
+	guard := d.disk
 	d.mu.Unlock()
 	h.mu.Lock()
 	d.mu.Lock()
@@ -301,20 +334,60 @@ func (d *SessionDriver) Segment(t SessionToken, opening bool, data []byte) error
 	}
 	var err error
 	if opening {
-		err = spool.Open(h.dir).PutOpening(data)
+		if int64(len(data)) > diskPieceBytes {
+			err = errors.New("the opening exceeds the 64 MB complete-piece limit")
+		} else {
+			err = spool.Open(h.dir).PutOpening(data)
+		}
 	} else {
-		err = h.caller.PutPiece(data)
+		err = completePieceSize(h.dir, len(data))
+		if err == nil {
+			err = h.caller.PutPiece(data)
+		}
 	}
 	err = d.piecesError(h, err)
 	h.mu.Unlock()
-	if err != nil && d.failed() == nil {
+	if d.failed() != nil {
+		return err
+	}
+	if err != nil {
 		reason := err.Error()
 		if d.integrated {
 			reason = "Recording stopped, because a piece couldn't be written: " + reason
 		}
-		return errors.Join(err, d.Stop(t.ID, reason))
+		err = errors.Join(err, d.stop(t.ID, reason, false, t))
+	}
+	if !opening && guard != nil && d.failed() == nil {
+		d.mu.Lock()
+		final := d.owns(t) && d.core.Records[t.ID-1].Stopped
+		d.mu.Unlock()
+		if decision, ran := guard.piece(final); ran && decision.EmitsStop {
+			err = errors.Join(err, d.stop(t.ID, diskStopReason, false, t))
+		}
 	}
 	return err
+}
+
+func completePieceSize(dir string, size int) error {
+	if int64(size) > diskPieceBytes {
+		return errors.New("the piece exceeds the 64 MB complete-piece limit")
+	}
+	opening, err := os.Stat(filepath.Join(dir, "init.mp4"))
+	if err != nil {
+		return err
+	}
+	if opening.Size() > diskPieceBytes-int64(size) {
+		return errors.New("the piece with its opening exceeds the 64 MB complete-piece limit")
+	}
+	return nil
+}
+
+// Called under the control lock only at permanent capture closure.
+func (d *SessionDriver) endDisk() {
+	if d.disk != nil {
+		d.disk.end()
+		d.disk = nil
+	}
 }
 
 func (d *SessionDriver) addReason(id int, words string) {
@@ -338,6 +411,40 @@ func (d *SessionDriver) configure(t SessionToken, c Config, context string, agai
 	if again && (d.core.Records[t.ID-1].Stopped || d.core.Control.Capture.Mode != session.StartMode) {
 		d.mu.Unlock()
 		return nil
+	}
+	if again {
+		guard := d.disk
+		d.mu.Unlock()
+		decision, ran := guard.resume()
+		if ran && !decision.Allowed {
+			if decision.EmitsStop {
+				if err := d.stop(t.ID, diskStopReason, false, t); err != nil {
+					return err
+				}
+			}
+			// The failed preparation already ended capture. No edge reply
+			// can arrive for the retry we have just refused.
+			if err := d.Report(t, Failed, ""); err != nil {
+				return err
+			}
+			return errDiskCaptureClosed
+		}
+		d.mu.Lock()
+		if err := d.failed(); err != nil {
+			d.mu.Unlock()
+			return err
+		}
+		if !ran || !d.owns(t) || d.core.Control.Capture.Mode != session.StartMode {
+			d.mu.Unlock()
+			return nil
+		}
+		if d.core.Records[t.ID-1].Stopped {
+			d.mu.Unlock()
+			if err := d.Report(t, Failed, ""); err != nil {
+				return err
+			}
+			return errDiskCaptureClosed
+		}
 	}
 	d.kept.Selections[t.ID], d.kept.Contexts[t.ID] = c, context
 	err := d.save()

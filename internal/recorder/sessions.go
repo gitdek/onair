@@ -45,6 +45,7 @@ type SessionOptions struct {
 	Pieces    func(int, string) spool.PiecesOptions
 	Finish    func(int, func() error) error
 	Boundary  func(string) error
+	FreeSpace func(string) (int64, error)
 }
 
 type SessionSnapshot struct {
@@ -84,6 +85,8 @@ type SessionDriver struct {
 	captureReady  bool
 	captureSent   bool
 	stopSent      bool
+	disk          *diskGuard
+	startCheck    uint64
 	quitting      bool
 	quitSent      bool
 
@@ -123,6 +126,9 @@ func (a *App) OpenSessions(opts SessionOptions) (*SessionDriver, error) {
 func (a *App) openSessions(opts SessionOptions, integrated bool) (*SessionDriver, error) {
 	a.mu.Lock()
 	root, edge, now := a.spool, a.edge, a.now
+	if opts.FreeSpace == nil {
+		opts.FreeSpace = a.freeSpace
+	}
 	a.mu.Unlock()
 	if opts.Now == nil {
 		opts.Now = now

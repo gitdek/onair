@@ -174,6 +174,7 @@ type App struct {
 	initMu     sync.Mutex
 	sessions   *SessionDriver
 	sessionErr error
+	freeSpace  func(string) (int64, error)
 	token      SessionToken
 	stopAsked  bool
 	notices    map[int]string
@@ -207,6 +208,20 @@ func New(edge Edge, config Config, spoolDir, outDir, settingsFile string, now fu
 		}
 	}
 	return a
+}
+
+// SetFreeSpaceReader installs the lazy App's default without opening its spool.
+// Once UseSessions binds the driver, its reader cannot be replaced.
+func (a *App) SetFreeSpaceReader(read func(string) (int64, error)) error {
+	a.initMu.Lock()
+	defer a.initMu.Unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.sessions != nil || a.sessionErr != nil {
+		return errors.New("the session disk reader is already bound")
+	}
+	a.freeSpace = read
+	return nil
 }
 
 // Launched opens the durable callers and drains recovery in the background.
