@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gitdek/onair/core/pieces/pieces"
 	"github.com/gitdek/onair/core/session/session"
@@ -21,12 +22,16 @@ import (
 // effect, including saves of otherwise readable records. Decisions stay in the
 // cores; these checks only guard their restoration bounds and disk names.
 type sessionPieceRecord struct {
-	Version    int              `json:"version"`
-	Core       pieces.Recording `json:"core"`
-	JoinedName string           `json:"joinedName"`
-	Detail     string           `json:"detail,omitempty"`
-	StopReason string           `json:"stopReason,omitempty"`
-	Stopped    bool             `json:"stopped,omitempty"`
+	Version      int                        `json:"version"`
+	Core         pieces.Recording           `json:"core"`
+	JoinedName   string                     `json:"joinedName"`
+	Detail       string                     `json:"detail,omitempty"`
+	StopReason   string                     `json:"stopReason,omitempty"`
+	Stopped      bool                       `json:"stopped,omitempty"`
+	Captures     []spool.CaptureRecord      `json:"captures"`
+	Closures     map[int]spool.PieceClosure `json:"closures"`
+	LastClosedAt time.Time                  `json:"lastClosedAt"`
+	Pending      json.RawMessage            `json:"pending,omitempty"`
 }
 
 func (d *SessionDriver) restore() error {
@@ -61,6 +66,15 @@ func (d *SessionDriver) restore() error {
 	}
 	if d.kept.Imports == nil {
 		d.kept.Imports = make(map[int]string)
+	}
+	if d.kept.CaptureIntents == nil {
+		d.kept.CaptureIntents = make(map[int]CaptureIntent)
+	}
+	if d.kept.Version == 1 {
+		for id := range d.kept.Records {
+			d.kept.CaptureIntents[id] = CaptureIntent{Token: SessionToken{ID: id, Attempt: 1}, Selection: d.kept.Selections[id]}
+		}
+		d.kept.Version = 2
 	}
 	var adopting []*sessionPieces
 	dirs := make(map[string]int)
@@ -145,8 +159,16 @@ func (d *SessionDriver) restore() error {
 		if err := json.Unmarshal(b, &k); err != nil {
 			return fmt.Errorf("%s isn't a pieces record On Air can read: %w", dir, err)
 		}
-		if !validSessionPieces(k, dir) || id != 0 && k.Core.ID != strconv.Itoa(id) || hasHand && hand.File() != k.JoinedName {
+		if spool.ValidatePiecesRecord(b, dir) != nil || id != 0 && k.Core.ID != strconv.Itoa(id) || hasHand && hand.File() != k.JoinedName {
 			return fmt.Errorf("%s isn't a pieces record On Air can read", dir)
+		}
+		if id != 0 && k.Version == 2 {
+			intent := d.kept.CaptureIntents[id]
+			for _, capture := range k.Captures {
+				if !capture.RequestedAt.IsZero() && (!intent.TargetKnown || capture.Attempt != intent.Token.Attempt || !capture.RequestedAt.Equal(intent.RequestedAt)) {
+					return fmt.Errorf("%s doesn't match its session capture intent", dir)
+				}
+			}
 		}
 		if name := d.kept.Imports[id]; name != "" && name != k.JoinedName {
 			return fmt.Errorf("%s doesn't match its saved import destination", dir)
@@ -207,38 +229,6 @@ func validSessionJoinedName(name string) bool {
 	}
 	for _, reserved := range []string{"pieces.json", "handover.json", "done"} {
 		if strings.EqualFold(name, reserved) {
-			return false
-		}
-	}
-	return true
-}
-
-func validSessionPieces(k sessionPieceRecord, dir string) bool {
-	b, m := k.Core, k.Core.Meta
-	if k.Version != 1 || b.ID == "" || b.Spool != dir || b.Limit != 3 || len(b.Pieces) > 21600 || !validSessionJoinedName(k.JoinedName) {
-		return false
-	}
-	switch m.Phase {
-	case "Capture", "Write", "Name", "DiscardPiece", "Empty", "JoinReady", "Join", "PublishJoin", "JoinFailed", "DiscardJoinRetry", "DiscardJoinFailed", "HandoverReady", "Handover", "HandoverFailed", "Retained", "Remove", "Done":
-	default:
-		return false
-	}
-	switch m.Capture {
-	case "active", "paused", "failed", "final":
-	default:
-		return false
-	}
-	if m.NextNumber < 1 || m.NextNumber > 21601 || m.NextNumber-1 > len(b.Pieces) || m.Open < 0 || m.Open > len(b.Pieces) || m.JoinCount < 0 || m.JoinCount > len(b.Pieces) || m.Interruptions < 0 || m.Interruptions > b.Limit {
-		return false
-	}
-	if (m.Phase == "Write" || m.Phase == "Name" || m.Phase == "DiscardPiece") && m.Open == 0 {
-		return false
-	}
-	if m.RetentionElapsed && !m.HandedOver || (m.Phase == "Remove" || m.Phase == "Done") && (!m.HandedOver || !m.RetentionElapsed) {
-		return false
-	}
-	for _, p := range b.Pieces {
-		if p.Duration <= 0 || p.Gap < 0 || p.Omitted && p.Gap != p.Duration || !p.Omitted && p.Gap != 0 {
 			return false
 		}
 	}
@@ -326,6 +316,12 @@ func (d *SessionDriver) createPieces(h *sessionPieces) error {
 		return err
 	}
 	h.caller, h.creating = c, false
+	d.mu.Lock()
+	intent := d.kept.CaptureIntents[h.id]
+	d.mu.Unlock()
+	if intent.TargetKnown {
+		return c.BeginCaptureAt(intent.Token.Attempt, intent.RequestedAt)
+	}
 	return nil
 }
 

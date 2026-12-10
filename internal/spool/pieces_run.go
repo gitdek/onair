@@ -22,6 +22,9 @@ func (c *PiecesCaller) Run(folder string) error {
 	if c.halt != nil {
 		return c.halt
 	}
+	if err := c.keepFirstOpening(); err != nil {
+		return err
+	}
 	if err := c.discardEvidence(); err != nil {
 		return err
 	}
@@ -40,6 +43,7 @@ func (c *PiecesCaller) Run(folder string) error {
 			if err != nil {
 				return c.keepError(err)
 			}
+			c.kept.Pending = nil
 			err = c.changed(b.ReportRemnantDiscarded(true))
 		case "JoinReady":
 			err = c.changed(b.RequestJoin())
@@ -106,10 +110,17 @@ func (c *PiecesCaller) prepareJoin() error {
 	for i := range inventory {
 		inventory[i] = i + 1
 	}
-	var report JoinPreparation
+	var captures []Capture
+	for _, a := range c.kept.Captures {
+		if a.LastPiece >= a.FirstPiece {
+			captures = append(captures, Capture{FirstPiece: a.FirstPiece, Opening: a.Opening,
+				OffsetTicks: a.OffsetTicks, OffsetTimescale: a.OffsetTimescale})
+		}
+	}
+	var report CaptureJoinPreparation
 	err := c.effect("prepare-join", func() error {
 		var err error
-		report, err = c.stage.PrepareJoin(c.joinedPath(), inventory)
+		report, err = c.stage.PrepareCaptureJoin(c.joinedPath(), inventory, captures)
 		return err
 	})
 	if c.halt != nil {

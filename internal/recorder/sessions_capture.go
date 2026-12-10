@@ -78,6 +78,7 @@ func (d *SessionDriver) start(c Config, context string) (int, error) {
 	d.disk = guard
 	d.kept.Contexts[id] = context
 	d.kept.Directories[id], d.kept.Selections[id], d.kept.Creating[id] = dir, c, true
+	d.kept.CaptureIntents[id] = CaptureIntent{Token: d.token(d.core.Control.Capture), RequestedAt: at, Selection: c, TargetKnown: true}
 	d.preflight, d.preflightSent = d.opts.Preflight != nil, false
 	d.captureReady, d.captureSent, d.stopSent = false, false, false
 	h := &sessionPieces{id: id, dir: dir, name: name + " On Air.mp4", creating: true}
@@ -105,7 +106,8 @@ func (d *SessionDriver) start(c Config, context string) (int, error) {
 }
 
 func (d *SessionDriver) token(c session.Capture) SessionToken {
-	return SessionToken{ID: c.ID, Launch: d.kept.Launch, Attempt: c.Attempt}
+	// The core counts retries from zero; durable capture identities start at 1.
+	return SessionToken{ID: c.ID, Launch: d.kept.Launch, Attempt: c.Attempt + 1}
 }
 
 func (d *SessionDriver) owns(t SessionToken) bool {
@@ -337,10 +339,10 @@ func (d *SessionDriver) Segment(t SessionToken, opening bool, data []byte) error
 		if int64(len(data)) > diskPieceBytes {
 			err = errors.New("the opening exceeds the 64 MB complete-piece limit")
 		} else {
-			err = spool.Open(h.dir).PutOpening(data)
+			err = h.caller.PutOpening(data)
 		}
 	} else {
-		err = completePieceSize(h.dir, len(data))
+		err = completePieceSize(h.caller, len(data))
 		if err == nil {
 			err = h.caller.PutPiece(data)
 		}
@@ -368,15 +370,15 @@ func (d *SessionDriver) Segment(t SessionToken, opening bool, data []byte) error
 	return err
 }
 
-func completePieceSize(dir string, size int) error {
+func completePieceSize(c *spool.PiecesCaller, size int) error {
 	if int64(size) > diskPieceBytes {
 		return errors.New("the piece exceeds the 64 MB complete-piece limit")
 	}
-	opening, err := os.Stat(filepath.Join(dir, "init.mp4"))
+	opening, err := c.OpeningSize()
 	if err != nil {
 		return err
 	}
-	if opening.Size() > diskPieceBytes-int64(size) {
+	if int64(opening) > diskPieceBytes-int64(size) {
 		return errors.New("the piece with its opening exceeds the 64 MB complete-piece limit")
 	}
 	return nil
@@ -447,6 +449,9 @@ func (d *SessionDriver) configure(t SessionToken, c Config, context string, agai
 		}
 	}
 	d.kept.Selections[t.ID], d.kept.Contexts[t.ID] = c, context
+	intent := d.kept.CaptureIntents[t.ID]
+	intent.Selection = c
+	d.kept.CaptureIntents[t.ID] = intent
 	err := d.save()
 	d.mu.Unlock()
 	if err == nil && again {

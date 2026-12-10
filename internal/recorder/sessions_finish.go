@@ -77,6 +77,7 @@ func (d *SessionDriver) work() {
 			delete(d.kept.Ends, id)
 			delete(d.kept.Creating, id)
 			delete(d.kept.Contexts, id)
+			delete(d.kept.CaptureIntents, id)
 			continue
 		}
 		if d.core.RequestFinish() {

@@ -81,11 +81,15 @@ func (s *Stager) inspectPiece(n int, opening []byte, keep io.Writer) (int, error
 // Any positive number is allowed. A failed attempt stays for explicit discard.
 // Callers can inspect their complete piece bytes with mp4.Inspect before writing.
 func (s *Stager) WritePiece(n int, media io.Reader) error {
-	dst, err := s.piecePath(n)
+	opening, err := os.ReadFile(filepath.Join(s.r.Dir, openingName))
 	if err != nil {
 		return err
 	}
-	opening, err := os.ReadFile(filepath.Join(s.r.Dir, openingName))
+	return s.writeCapturePiece(n, opening, media)
+}
+
+func (s *Stager) writeCapturePiece(n int, opening []byte, media io.Reader) error {
+	dst, err := s.piecePath(n)
 	if err != nil {
 		return err
 	}

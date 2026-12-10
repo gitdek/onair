@@ -13,20 +13,21 @@ import (
 )
 
 type sessionRecord struct {
-	Version     int                    `json:"version"`
-	Capacity    int                    `json:"capacity"`
-	RetryLimit  int                    `json:"retryLimit"`
-	NextID      int                    `json:"nextID"`
-	Launch      uint64                 `json:"launch"`
-	Records     map[int]session.Record `json:"records"`
-	Queue       []int                  `json:"queue"`
-	Directories map[int]string         `json:"directories"`
-	Selections  map[int]Config         `json:"selections"`
-	Reasons     map[int]string         `json:"reasons"`
-	Ends        map[int]SessionNotice  `json:"ends"`
-	Contexts    map[int]string         `json:"contexts,omitempty"`
-	Imports     map[int]string         `json:"imports,omitempty"`
-	Creating    map[int]bool           `json:"creating,omitempty"`
+	Version        int                    `json:"version"`
+	Capacity       int                    `json:"capacity"`
+	RetryLimit     int                    `json:"retryLimit"`
+	NextID         int                    `json:"nextID"`
+	Launch         uint64                 `json:"launch"`
+	Records        map[int]session.Record `json:"records"`
+	Queue          []int                  `json:"queue"`
+	Directories    map[int]string         `json:"directories"`
+	Selections     map[int]Config         `json:"selections"`
+	Reasons        map[int]string         `json:"reasons"`
+	Ends           map[int]SessionNotice  `json:"ends"`
+	Contexts       map[int]string         `json:"contexts,omitempty"`
+	Imports        map[int]string         `json:"imports,omitempty"`
+	Creating       map[int]bool           `json:"creating,omitempty"`
+	CaptureIntents map[int]CaptureIntent  `json:"captureIntents"`
 }
 
 func (d *SessionDriver) readSession() error {
@@ -36,7 +37,7 @@ func (d *SessionDriver) readSession() error {
 		return err
 	}
 	if !exists {
-		d.kept = sessionRecord{Version: 1, Capacity: sessionCapacity, NextID: 1}
+		d.kept = sessionRecord{Version: 2, Capacity: sessionCapacity, NextID: 1}
 		return nil
 	}
 	// Only an absent file starts fresh. Every nonoptional field is written
@@ -70,7 +71,7 @@ func (d *SessionDriver) readSession() error {
 func (d *SessionDriver) validateSession() error {
 	k := &d.kept
 	bad := errors.New("invalid session identity, records or FIFO")
-	if k.Version != 1 || k.Capacity != sessionCapacity || k.RetryLimit != 0 || k.NextID < 1 || k.NextID > sessionCapacity+1 || k.Launch == ^uint64(0) || len(k.Queue) > sessionCapacity {
+	if (k.Version != 1 && k.Version != 2) || k.Capacity != sessionCapacity || k.RetryLimit != 0 || k.NextID < 1 || k.NextID > sessionCapacity+1 || k.Launch == ^uint64(0) || len(k.Queue) > sessionCapacity {
 		return bad
 	}
 	queued := make(map[int]bool)
@@ -123,6 +124,23 @@ func (d *SessionDriver) validateSession() error {
 	}
 	if len(k.Directories) != len(k.Records) || len(k.Selections) != len(k.Records) {
 		return bad
+	}
+	if k.Version == 2 {
+		if k.CaptureIntents == nil || len(k.CaptureIntents) != len(k.Records) {
+			return bad
+		}
+		for id, intent := range k.CaptureIntents {
+			if k.Records[id].Phase == session.Absent || intent.Token.ID != id || intent.Token.Attempt != 1 || intent.Token.Launch > k.Launch || intent.Selection != k.Selections[id] {
+				return bad
+			}
+			if intent.TargetKnown {
+				if intent.Token.Launch == 0 || intent.RequestedAt.IsZero() {
+					return bad
+				}
+			} else if !intent.RequestedAt.IsZero() || intent.Token.Launch != 0 {
+				return bad
+			}
+		}
 	}
 	for id := range k.Reasons {
 		if k.Records[id].Phase == session.Absent {
@@ -230,6 +248,7 @@ func (d *SessionDriver) save() (err error) {
 	k.Creating = sessionMetadata(k.Creating, k.Records)
 	k.Contexts = sessionMetadata(k.Contexts, k.Records)
 	k.Imports = sessionMetadata(k.Imports, k.Records)
+	k.CaptureIntents = sessionMetadata(k.CaptureIntents, k.Records)
 	data, err := json.Marshal(k)
 	if err != nil {
 		return err
