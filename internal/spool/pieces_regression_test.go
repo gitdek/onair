@@ -146,7 +146,7 @@ func TestPiecesCallerInvalidRecordRemainsUnchanged(t *testing.T) {
 			}
 			switch field {
 			case "version":
-				record[field] = 2
+				record[field] = 3
 			case "joinedName":
 				record[field] = "handover.json"
 			case "core":

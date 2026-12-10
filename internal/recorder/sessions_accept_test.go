@@ -78,7 +78,7 @@ import (
 // MenuSaid be persisted. A failed display halts dispatch until a fresh open.
 // Pending end Result/Text/Path/Gaps must be replayed verbatim, not re-rendered.
 //
-// session.json version 1 is compact JSON with capacity:65536, retryLimit:0,
+// session.json version 2 is compact JSON with capacity:65536, retryLimit:0,
 // nextID, records (map of nonabsent ID -> session.Record), queue (active FIFO),
 // directories, selections, reasons, ends, and any further necessary caller data.
 // Acknowledgement removes unneeded per-session metadata but keeps nextID; a
@@ -290,25 +290,34 @@ func (d *driver45) Snapshot() snapshot45 {
 }
 
 type disk45 struct {
-	Version     int                    `json:"version"`
-	Capacity    int                    `json:"capacity"`
-	RetryLimit  int                    `json:"retryLimit"`
-	NextID      int                    `json:"nextID"`
-	Records     map[int]session.Record `json:"records"`
-	Queue       []int                  `json:"queue"`
-	Directories map[int]string         `json:"directories"`
-	Selections  map[int]Config         `json:"selections"`
-	Reasons     map[int]string         `json:"reasons"`
-	Ends        map[int]notice45       `json:"ends"`
+	Version        int                    `json:"version"`
+	Launch         uint64                 `json:"launch"`
+	CaptureIntents map[int]CaptureIntent  `json:"captureIntents"`
+	Contexts       map[int]string         `json:"contexts,omitempty"`
+	Imports        map[int]string         `json:"imports,omitempty"`
+	Creating       map[int]bool           `json:"creating,omitempty"`
+	Capacity       int                    `json:"capacity"`
+	RetryLimit     int                    `json:"retryLimit"`
+	NextID         int                    `json:"nextID"`
+	Records        map[int]session.Record `json:"records"`
+	Queue          []int                  `json:"queue"`
+	Directories    map[int]string         `json:"directories"`
+	Selections     map[int]Config         `json:"selections"`
+	Reasons        map[int]string         `json:"reasons"`
+	Ends           map[int]notice45       `json:"ends"`
 }
 
 type pieceDisk45 struct {
-	Version    int              `json:"version"`
-	Core       pieces.Recording `json:"core"`
-	JoinedName string           `json:"joinedName"`
-	Detail     string           `json:"detail"`
-	StopReason string           `json:"stopReason"`
-	Stopped    bool             `json:"stopped"`
+	Version      int                        `json:"version"`
+	Core         pieces.Recording           `json:"core"`
+	JoinedName   string                     `json:"joinedName"`
+	Detail       string                     `json:"detail"`
+	StopReason   string                     `json:"stopReason"`
+	Stopped      bool                       `json:"stopped"`
+	Captures     []spool.CaptureRecord      `json:"captures"`
+	Closures     map[int]spool.PieceClosure `json:"closures"`
+	LastClosedAt time.Time                  `json:"lastClosedAt"`
+	Pending      json.RawMessage            `json:"pending,omitempty"`
 }
 
 type capture45 struct {
@@ -487,9 +496,14 @@ func media45(decode, duration uint32, payload string) (opening, media []byte) {
 	tkhd := atom45("tkhd", full45(3, make([]byte, 8), word45(1), word45(0), word45(0), make([]byte, 60)))
 	mdhd := atom45("mdhd", full45(0, make([]byte, 8), word45(1000), word45(0), word45(0)))
 	hdlr := atom45("hdlr", full45(0, word45(0), []byte("vide"), make([]byte, 12), []byte("fixture\x00")))
-	track := atom45("trak", tkhd, atom45("mdia", mdhd, hdlr, atom45("minf")))
+	sample := make([]byte, 78)
+	binary.BigEndian.PutUint16(sample[6:], 1)
+	binary.BigEndian.PutUint16(sample[24:], 1920)
+	binary.BigEndian.PutUint16(sample[26:], 1080)
+	stsd := atom45("stsd", full45(0, word45(1), atom45("avc1", sample, atom45("avcC", []byte{1, 66, 0, 30, 255, 225, 0, 1, 103, 1, 0, 1, 104}))))
+	track := atom45("trak", tkhd, atom45("mdia", mdhd, hdlr, atom45("minf", atom45("stbl", stsd))))
 	trex := atom45("trex", full45(0, word45(1), word45(1), word45(0), word45(0), word45(0)))
-	opening = bytes.Join([][]byte{atom45("ftyp", []byte("iso6"), word45(0), []byte("iso6mp41")), atom45("moov", atom45("mvhd", full45(0, make([]byte, 8), word45(1000), make([]byte, 80))), track, atom45("mvex", trex))}, nil)
+	opening = bytes.Join([][]byte{atom45("ftyp", []byte("iso6"), word45(0), []byte("iso6mp41")), atom45("moov", atom45("mvhd", full45(0, make([]byte, 8), word45(1000), word45(0), make([]byte, 80))), track, atom45("mvex", trex))}, nil)
 	moof := func(offset uint32) []byte {
 		tfhd := atom45("tfhd", full45(0x020018, word45(1), word45(duration), word45(uint32(len(payload)))))
 		tfdt := atom45("tfdt", full45(0x01000000, binary.BigEndian.AppendUint64(nil, uint64(decode))))
@@ -1111,7 +1125,7 @@ func TestSessionsIdentityAndCompactPersistence(t *testing.T) {
 		}
 		b := read45(t, filepath.Join(p.root, "session.json"))
 		k := saved45(t, p.root)
-		if len(b) > 16384 || k.Version != 1 || k.Capacity != 65536 || k.RetryLimit != 0 || len(k.Records) != 1 || len(k.Queue) != 0 || k.NextID != id+1 {
+		if len(b) > 16384 || k.Version != 2 || k.Capacity != 65536 || k.RetryLimit != 0 || len(k.Records) != 1 || len(k.Queue) != 0 || k.NextID != id+1 {
 			t.Fatalf("not compact persisted state: %d bytes, %+v", len(b), k)
 		}
 		must45(t, p.d.Report(token, Failed, "cannot start"))
@@ -1515,7 +1529,7 @@ func TestSessionsEveryBoundaryRecovery(t *testing.T) {
 			}
 		}
 	}
-	for _, point := range []string{"before-preflight", "after-preflight", "before-quit", "after-quit"} {
+	for _, point := range []string{"before-preflight", "after-preflight", "before-quit", "after-quit", "pieces/1/before-write-opening", "pieces/1/after-write-opening", "pieces/1/before-publish-opening", "pieces/1/after-publish-opening", "pieces/1/before-discard-opening", "pieces/1/after-discard-opening"} {
 		if !points[point] {
 			t.Fatalf("did not fault %s", point)
 		}

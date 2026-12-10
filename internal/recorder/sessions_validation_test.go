@@ -88,7 +88,7 @@ func TestSessionsIncompleteRecordsLeaveFilesUnchanged(t *testing.T) {
 		{name: "empty-object", value: "{}"},
 		{name: "null-record", value: "null"},
 	}
-	for _, field := range []string{"version", "capacity", "retryLimit", "nextID", "launch", "records", "queue", "directories", "selections", "reasons", "ends"} {
+	for _, field := range []string{"version", "capacity", "retryLimit", "nextID", "launch", "records", "queue", "directories", "selections", "reasons", "ends", "captureIntents"} {
 		tests = append(tests, struct{ name, field, value string }{"missing-" + field, field, ""},
 			struct{ name, field, value string }{"null-" + field, field, "null"})
 	}

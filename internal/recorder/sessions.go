@@ -21,6 +21,15 @@ type SessionToken struct {
 	Attempt int
 }
 
+// CaptureIntent is saved before pieces or the capture edge sees this request.
+// Version-1 sessions and imports have explicitly unknown time and target.
+type CaptureIntent struct {
+	Token       SessionToken
+	RequestedAt time.Time
+	Selection   Config
+	TargetKnown bool
+}
+
 type SessionNotice struct {
 	ID         int
 	Kind       string
@@ -49,12 +58,13 @@ type SessionOptions struct {
 }
 
 type SessionSnapshot struct {
-	Core        session.Session
-	NextID      int
-	Directories map[int]string
-	Selections  map[int]Config
-	Reasons     map[int]string
-	Ends        map[int]SessionNotice
+	Core           session.Session
+	NextID         int
+	Directories    map[int]string
+	Selections     map[int]Config
+	Reasons        map[int]string
+	Ends           map[int]SessionNotice
+	CaptureIntents map[int]CaptureIntent
 }
 
 // SessionDriver persists the session core's decisions before dispatching them.
@@ -190,7 +200,7 @@ func (d *SessionDriver) Snapshot() SessionSnapshot {
 	}
 	return SessionSnapshot{Core: b, NextID: d.kept.NextID,
 		Directories: maps.Clone(d.kept.Directories), Selections: maps.Clone(d.kept.Selections),
-		Reasons: maps.Clone(d.kept.Reasons), Ends: ends}
+		Reasons: maps.Clone(d.kept.Reasons), Ends: ends, CaptureIntents: maps.Clone(d.kept.CaptureIntents)}
 }
 
 func copySessionNotice(n SessionNotice) SessionNotice {

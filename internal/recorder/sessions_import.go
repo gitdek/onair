@@ -56,6 +56,7 @@ func (d *SessionDriver) acceptImport(h *sessionPieces) error {
 	}
 	d.kept.NextID++
 	d.kept.Directories[id], d.kept.Selections[id] = h.dir, Config{}
+	d.kept.CaptureIntents[id] = CaptureIntent{Token: SessionToken{ID: id, Attempt: 1}}
 	d.kept.Imports[id] = h.name
 	d.addReason(id, "Recovered a recording that was cut short.")
 	h.id = id

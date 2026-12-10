@@ -40,7 +40,7 @@ import (
 // Stopped distinguishes unresolved delivery.Err from HandoverFailed; ErrStuck
 // retains errors.Is identity. Detail and StopReason survive persistence/reload.
 //
-// pieces.json is version 1 JSON: {version, core, joinedName, detail, stopReason,
+// pieces.json is version 2 JSON: {version, core, joinedName, detail, stopReason,
 // stopped}. core uses pieces.Recording's fields but serializes only numbered
 // slots, including an outstanding open slot, never the unused capacity. Omitted
 // optional empty caller fields are fine. Load expands unused slots to zero.
@@ -195,12 +195,16 @@ type caller41 interface {
 	Snapshot() snapshot41
 }
 type disk41 struct {
-	Version    int              `json:"version"`
-	Core       pieces.Recording `json:"core"`
-	JoinedName string           `json:"joinedName"`
-	Detail     string           `json:"detail"`
-	StopReason string           `json:"stopReason"`
-	Stopped    bool             `json:"stopped"`
+	Version      int                        `json:"version"`
+	Core         pieces.Recording           `json:"core"`
+	JoinedName   string                     `json:"joinedName"`
+	Detail       string                     `json:"detail"`
+	StopReason   string                     `json:"stopReason"`
+	Stopped      bool                       `json:"stopped"`
+	Captures     []spool.CaptureRecord      `json:"captures"`
+	Closures     map[int]spool.PieceClosure `json:"closures"`
+	LastClosedAt time.Time                  `json:"lastClosedAt"`
+	Pending      json.RawMessage            `json:"pending,omitempty"`
 }
 type rig41 struct {
 	r       *spool.Recording
@@ -357,7 +361,7 @@ func TestPiecesCallerWriterLifecycle(t *testing.T) {
 	if len(s.Core.Pieces) != 21600 || s.Core.Limit != 3 || s.Core.ID != "stable-recording-41" || s.Core.Spool != p.r.Dir || s.JoinedName != joined41 {
 		t.Fatalf("configuration: %+v", s.Core.Meta)
 	}
-	if d := saved41(t, p.r); d.Version != 1 || len(d.Core.Pieces) != 0 || d.Core.ID != s.Core.ID || d.JoinedName != joined41 {
+	if d := saved41(t, p.r); d.Version != 2 || len(d.Core.Pieces) != 0 || d.Core.ID != s.Core.ID || d.JoinedName != joined41 {
 		t.Fatal("new record is not compact and complete")
 	}
 	before := read41(t, filepath.Join(p.r.Dir, "pieces.json"))
@@ -708,7 +712,9 @@ func TestPiecesCallerCapacityStopsAtLastClosedPiece(t *testing.T) {
 		if !b.AcceptPiece(2006) || !b.ReportPieceFlushed(true) || !b.ReportPieceNamed(true) {
 			t.Fatal("could not seed core")
 		}
+		d.Closures[n] = spool.PieceClosure{Attempt: 1}
 	}
+	d.Captures[0].LastPiece = 21599
 	d.Core = *b
 	d.Core.Pieces = d.Core.Pieces[:21599]
 	seed41(t, p.r, d)

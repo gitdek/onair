@@ -4,14 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/gitdek/onair/core/pieces/pieces"
-	"github.com/gitdek/onair/internal/mp4"
 )
 
 const (
@@ -34,11 +33,14 @@ type PiecesOptions struct {
 // host's FinishCapture declares it final. Stopped denotes unresolved delivery
 // I/O, as distinct from the core's explicit HandoverFailed outcome.
 type PiecesSnapshot struct {
-	Core       pieces.Recording
-	JoinedName string
-	Detail     string
-	StopReason string
-	Stopped    bool
+	Core         pieces.Recording
+	JoinedName   string
+	Detail       string
+	StopReason   string
+	Stopped      bool
+	Captures     []CaptureRecord
+	Closures     map[int]PieceClosure
+	LastClosedAt time.Time
 }
 
 // PiecesCaller carries out the pieces core's requests for one supplied
@@ -71,7 +73,8 @@ func (c *PiecesCaller) Snapshot() PiecesSnapshot {
 	b := c.kept.Core
 	b.Pieces = append([]pieces.Piece(nil), b.Pieces...)
 	return PiecesSnapshot{Core: b, JoinedName: c.kept.JoinedName,
-		Detail: c.kept.Detail, StopReason: c.kept.StopReason, Stopped: c.kept.Stopped}
+		Detail: c.kept.Detail, StopReason: c.kept.StopReason, Stopped: c.kept.Stopped,
+		Captures: copyCaptures(c.kept.Captures), Closures: maps.Clone(c.kept.Closures), LastClosedAt: c.kept.LastClosedAt}
 }
 
 // PutPiece accepts media without its opening segment. The duration is inspected
@@ -83,22 +86,36 @@ func (c *PiecesCaller) PutPiece(media []byte) error {
 	if c.halt != nil {
 		return c.halt
 	}
+	at := c.opts.Now()
 	b := &c.kept.Core
 	if b.Meta.Phase != "Capture" || b.Meta.Capture != "active" || b.Meta.CaptureFault || b.Meta.NextNumber > pieceCapacity {
 		return c.refused("accept another piece")
 	}
+	if len(c.kept.Captures) == 0 {
+		if err := c.legacyCapture(); err != nil {
+			return err
+		}
+		if err := c.save(); err != nil {
+			return err
+		}
+	}
+	a := c.kept.Captures[len(c.kept.Captures)-1]
+	if len(a.Opening) == 0 || b.Meta.NextNumber != a.LastPiece+1 {
+		return c.refused("write without a resolved capture or reuse closed evidence")
+	}
+	if err := c.keepFirstOpening(); err != nil {
+		return err
+	}
 	if err := c.discardEvidence(); err != nil {
 		return err
 	}
-	duration := 4000
-	if opening, err := os.ReadFile(filepath.Join(c.r.Dir, openingName)); err == nil {
-		duration, _ = mp4.Inspect(io.MultiReader(bytes.NewReader(opening), bytes.NewReader(media)), opening)
-	}
+	closure, duration := c.closure(a.Opening, media, at)
+	c.kept.Pending = &pendingClosure{Number: b.Meta.NextNumber, Closure: closure}
 	if err := c.changed(b.AcceptPiece(duration)); err != nil {
 		return err
 	}
 	n := b.Meta.Open
-	err := c.effect("write-piece", func() error { return c.stage.WritePiece(n, bytes.NewReader(media)) })
+	err := c.effect("write-piece", func() error { return c.stage.writeCapturePiece(n, a.Opening, bytes.NewReader(media)) })
 	if c.halt != nil {
 		return c.halt
 	}
@@ -126,6 +143,7 @@ func (c *PiecesCaller) PutPiece(media []byte) error {
 	if !b.ReportPieceNamed(true) {
 		return c.refused("report a named piece")
 	}
+	c.commitClosure()
 	if b.Meta.NextNumber > pieceCapacity {
 		c.kept.StopReason = "the recording has reached its piece capacity"
 	}
@@ -173,8 +191,15 @@ func (c *PiecesCaller) CarryOn() error {
 	if c.halt != nil {
 		return c.halt
 	}
-	if c.kept.Core.Meta.NextNumber > pieceCapacity {
+	m := c.kept.Core.Meta
+	if m.NextNumber > pieceCapacity || m.Phase != "Capture" || m.Capture != "paused" || m.CaptureFault || c.kept.Pending != nil {
 		return c.refused("carry on capture")
+	}
+	if len(c.kept.Captures) != 0 && m.NextNumber != c.kept.Captures[len(c.kept.Captures)-1].LastPiece+1 {
+		return c.refused("reuse closed capture evidence")
+	}
+	if err := c.discardEvidence(); err != nil {
+		return err
 	}
 	return c.changed(c.kept.Core.CarryOn())
 }

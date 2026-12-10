@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/gitdek/onair/core/pieces/pieces"
 )
@@ -16,12 +17,16 @@ import (
 const piecesRecordName = "pieces.json"
 
 type piecesRecord struct {
-	Version    int              `json:"version"`
-	Core       pieces.Recording `json:"core"`
-	JoinedName string           `json:"joinedName"`
-	Detail     string           `json:"detail,omitempty"`
-	StopReason string           `json:"stopReason,omitempty"`
-	Stopped    bool             `json:"stopped,omitempty"`
+	Version      int                  `json:"version"`
+	Core         pieces.Recording     `json:"core"`
+	JoinedName   string               `json:"joinedName"`
+	Detail       string               `json:"detail,omitempty"`
+	StopReason   string               `json:"stopReason,omitempty"`
+	Stopped      bool                 `json:"stopped,omitempty"`
+	Captures     []CaptureRecord      `json:"captures"`
+	Closures     map[int]PieceClosure `json:"closures"`
+	LastClosedAt time.Time            `json:"lastClosedAt"`
+	Pending      *pendingClosure      `json:"pending,omitempty"`
 }
 
 // StartPieces creates bookkeeping for a new recording, with the supplied
@@ -44,7 +49,15 @@ func (r *Recording) StartPieces(id, joinedName string, opts PiecesOptions) (*Pie
 			return nil, fmt.Errorf("%s already has recording metadata or media: %s", r.Dir, name)
 		}
 	}
-	c.kept = piecesRecord{Version: 1, Core: *pieces.New(pieceCapacity, pieceLimit, id, r.Dir), JoinedName: joinedName}
+	c.kept = piecesRecord{Version: 2, Core: *pieces.New(pieceCapacity, pieceLimit, id, r.Dir), JoinedName: joinedName,
+		Captures: []CaptureRecord{}, Closures: make(map[int]PieceClosure)}
+	if _, err := os.Lstat(filepath.Join(r.Dir, openingName)); err == nil {
+		if err := c.legacyCapture(); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	if err := c.save(); err != nil {
 		return nil, err
 	}
@@ -68,11 +81,19 @@ func (r *Recording) LoadPieces(opts PiecesOptions) (*PiecesCaller, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := ValidatePiecesRecord(data, r.Dir); err != nil {
+		return nil, fmt.Errorf("%s isn't a pieces record On Air can read: %w", path, err)
+	}
 	if err := json.Unmarshal(data, &c.kept); err != nil {
 		return nil, fmt.Errorf("%s isn't a pieces record On Air can read: %w", path, err)
 	}
 	if !c.validRecord() {
 		return nil, fmt.Errorf("%s isn't a pieces record On Air can read", path)
+	}
+	if c.kept.Version == 1 {
+		if err := c.legacyCapture(); err != nil {
+			return nil, err
+		}
 	}
 	b := &c.kept.Core
 	slots := make([]pieces.Piece, pieceCapacity)
@@ -100,6 +121,9 @@ func (r *Recording) LoadPieces(opts PiecesOptions) (*PiecesCaller, error) {
 		if err != nil {
 			return nil, err
 		}
+	}
+	if p := c.kept.Pending; p != nil && named[p.Number-1] {
+		c.commitClosure()
 	}
 	b.Recover(named, joined)
 	if b.Meta.Error == "interruption limit" {
@@ -139,7 +163,7 @@ func (c *PiecesCaller) validJoinedName(name string) bool {
 func (c *PiecesCaller) validRecord() bool {
 	k := &c.kept
 	b, m := &k.Core, k.Core.Meta
-	if k.Version != 1 || b.ID == "" || b.Spool != c.r.Dir || b.Limit != pieceLimit || !c.validJoinedName(k.JoinedName) || len(b.Pieces) > pieceCapacity {
+	if (k.Version != 1 && k.Version != 2) || b.ID == "" || b.Spool != c.r.Dir || b.Spool != filepath.Clean(b.Spool) || b.Limit != pieceLimit || !c.validJoinedName(k.JoinedName) || len(b.Pieces) > pieceCapacity {
 		return false
 	}
 	switch m.Phase {
@@ -166,7 +190,31 @@ func (c *PiecesCaller) validRecord() bool {
 			return false
 		}
 	}
-	return true
+	return k.Version == 1 || c.validCaptures()
+}
+
+// ValidatePiecesRecord checks the same envelope LoadPieces reads, without
+// reconciliation, callbacks or writes. Session launch checks every file first.
+func ValidatePiecesRecord(data []byte, dir string) error {
+	c := newPiecesCaller(Open(dir), PiecesOptions{})
+	if err := json.Unmarshal(data, &c.kept); err != nil {
+		return err
+	}
+	if c.kept.Version == 2 {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(data, &fields); err != nil {
+			return err
+		}
+		for _, name := range []string{"captures", "closures", "lastClosedAt"} {
+			if value, ok := fields[name]; !ok || string(value) == "null" {
+				return fmt.Errorf("pieces record has no %s evidence", name)
+			}
+		}
+	}
+	if !c.validRecord() {
+		return errors.New("invalid pieces record or capture evidence")
+	}
+	return nil
 }
 
 // save writes all scalars and numbered slots, including an open or discarded
@@ -181,9 +229,6 @@ func (c *PiecesCaller) save() (err error) {
 			c.halt = err
 		}
 	}()
-	if err = c.at("before-save"); err != nil {
-		return err
-	}
 	k := c.kept
 	n := len(k.Core.Pieces)
 	for n > 0 && k.Core.Pieces[n-1] == (pieces.Piece{}) {
@@ -192,6 +237,12 @@ func (c *PiecesCaller) save() (err error) {
 	k.Core.Pieces = k.Core.Pieces[:n]
 	data, err := json.Marshal(k)
 	if err != nil {
+		return err
+	}
+	if err = ValidatePiecesRecord(data, c.r.Dir); err != nil {
+		return err
+	}
+	if err = c.at("before-save"); err != nil {
 		return err
 	}
 	tmp := filepath.Join(c.r.Dir, "."+piecesRecordName+".part")

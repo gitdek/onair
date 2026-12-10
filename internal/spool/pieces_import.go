@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/gitdek/onair/core/pieces/pieces"
 )
@@ -24,7 +25,10 @@ func (r *Recording) ImportPieces(id, name string, opts PiecesOptions) (*PiecesCa
 	path := filepath.Join(r.Dir, piecesRecordName)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		c.kept = piecesRecord{Version: 1, Core: *pieces.New(pieceCapacity, pieceLimit, id, r.Dir), JoinedName: name}
+		c.kept = piecesRecord{Core: *pieces.New(pieceCapacity, pieceLimit, id, r.Dir), JoinedName: name}
+		if err := c.legacyCapture(); err != nil {
+			return nil, err
+		}
 		if err := c.save(); err != nil {
 			return nil, err
 		}
@@ -32,11 +36,19 @@ func (r *Recording) ImportPieces(id, name string, opts PiecesOptions) (*PiecesCa
 		if err != nil {
 			return nil, err
 		}
+		if err := ValidatePiecesRecord(data, r.Dir); err != nil {
+			return nil, err
+		}
 		if err := json.Unmarshal(data, &c.kept); err != nil {
 			return nil, err
 		}
 		if !c.validRecord() || c.kept.Core.ID != id || c.kept.JoinedName != name {
 			return nil, errors.New("legacy import does not match its saved intent")
+		}
+		if c.kept.Version == 1 {
+			if err := c.legacyCapture(); err != nil {
+				return nil, err
+			}
 		}
 		slots := make([]pieces.Piece, pieceCapacity)
 		copy(slots, c.kept.Core.Pieces)
@@ -64,14 +76,20 @@ func (r *Recording) ImportPieces(id, name string, opts PiecesOptions) (*PiecesCa
 		switch b.Meta.Phase {
 		case "Capture":
 			duration := 4000
+			cl := PieceClosure{Attempt: 1}
 			if err := c.effect("inspect-import", func() error {
 				// Damaged media still has a closed name. The join omits it;
 				// usable timing is kept even when inspection reports damage.
 				duration, _ = c.stage.InspectPiece(n)
+				opening := c.kept.Captures[0].Opening
+				if data, err := os.ReadFile(filepath.Join(r.Dir, pieceName(n))); err == nil && len(data) >= len(opening) {
+					cl, _ = c.closure(opening, data[len(opening):], time.Time{})
+				}
 				return nil
 			}); err != nil {
 				return nil, err
 			}
+			c.kept.Pending = &pendingClosure{Number: n, Closure: cl}
 			if err := c.changed(b.AcceptPiece(duration)); err != nil {
 				return nil, err
 			}
@@ -85,6 +103,9 @@ func (r *Recording) ImportPieces(id, name string, opts PiecesOptions) (*PiecesCa
 				ok = b.ReportPieceFlushed(true)
 			} else {
 				ok = b.ReportPieceNamed(true)
+				if ok {
+					c.commitClosure()
+				}
 			}
 			if err := c.changed(ok); err != nil {
 				return nil, err

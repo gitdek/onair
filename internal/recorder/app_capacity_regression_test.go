@@ -23,6 +23,14 @@ func TestAppStopsAtTheLastRealPieceSlot(t *testing.T) {
 	defer h.mu.Unlock()
 	// Seed the preceding 21,599 publications through public core transitions,
 	// as in the pieces caller's boundary fixture, without 86,000 disk flushes.
+	var k sessionPieceRecord
+	data, err := os.ReadFile(filepath.Join(dir, "pieces.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &k); err != nil {
+		t.Fatal(err)
+	}
 	b := pieces.New(21600, 3, "1", dir)
 	for n := 1; n < 21600; n++ {
 		if n > 1 {
@@ -33,10 +41,11 @@ func TestAppStopsAtTheLastRealPieceSlot(t *testing.T) {
 		if !b.AcceptPiece(4000) || !b.ReportPieceFlushed(true) || !b.ReportPieceNamed(true) {
 			t.Fatal("could not build the full-capacity core fixture")
 		}
+		k.Closures[n] = k.Closures[1]
 	}
 	b.Pieces = b.Pieces[:21599]
-	k := sessionPieceRecord{Version: 1, Core: *b, JoinedName: h.name}
-	data, err := json.Marshal(k)
+	k.Core, k.Captures[0].LastPiece = *b, 21599
+	data, err = json.Marshal(k)
 	if err != nil {
 		t.Fatal(err)
 	}
