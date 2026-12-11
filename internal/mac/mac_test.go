@@ -208,7 +208,7 @@ func TestTheMenuLetsGoOfWhatItShowed(t *testing.T) {
 	displays := []Choice{{ID: "display one", Title: long, Picked: true}, {ID: "display two", Title: long}}
 	tell := func() {
 		Show(true, long, long)
-		Choices(true, displays, long, long, long, true, "local")
+		Choices(false, true, displays, long, long, long, true, "local")
 	}
 	grew := make(chan int64)
 	go func() {

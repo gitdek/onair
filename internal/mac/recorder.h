@@ -171,7 +171,7 @@ void onair_show(int recording, const char *last, const char *note);
 // names the picked area and the picked window, if any, what names the
 // folder recordings go to, whether Live Context is on, and which model is
 // asked about the call, if any. Any thread may call it.
-void onair_choices(int open, const onair_choice *displays, int count, const char *area, const char *window, const char *folder, int live, const char *judge);
+void onair_choices(int open, int can_stop, const onair_choice *displays, int count, const char *area, const char *window, const char *folder, int live, const char *judge);
 // SelectArea dims a display and lets a person drag out an area of it.
 // onairArea follows, unless they cancel.
 void onair_select_area(const char *display);
@@ -209,6 +209,7 @@ void onair_live_show(int visible, const char *display, const char *status, const
 void onair_test_run_main(double seconds);
 void onair_test_wait_main(void);
 long onair_test_malloc_in_use(void);
+int onair_test_menu(int recording, int open, int can_stop, int *enabled, int *clock, int *quit);
 // TestPanelLayout lays out what the panel would show of rows, without a
 // window, on the main thread, and says how tall it is and how many parts
 // of it a click opens. Any thread but the main one may call it.

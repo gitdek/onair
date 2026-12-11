@@ -108,8 +108,10 @@ type SessionDriver struct {
 
 	// Fault callbacks from control and pieces share a latch. Once one fails,
 	// even the other worker may not expose a subsequent boundary or effect.
-	faultMu sync.Mutex
-	halt    error
+	faultMu  sync.Mutex
+	halt     error
+	onHalt   func()
+	haltDone chan struct{}
 }
 
 type sessionPieces struct {
@@ -223,7 +225,7 @@ func (d *SessionDriver) Wait(ctx context.Context) error {
 		working, done := d.working, d.done
 		d.mu.Unlock()
 		if !working {
-			return d.failed()
+			return d.waitHalt(ctx)
 		}
 		select {
 		case <-done:
@@ -242,8 +244,9 @@ func (d *SessionDriver) failed() error {
 func (d *SessionDriver) fail(err error) error {
 	d.faultMu.Lock()
 	defer d.faultMu.Unlock()
-	if d.halt == nil {
+	if d.halt == nil && err != nil {
 		d.halt = err
+		d.notifyHalt()
 	}
 	return d.halt
 }
@@ -253,6 +256,9 @@ func (d *SessionDriver) at(point string) error {
 	defer d.faultMu.Unlock()
 	if d.halt == nil && d.opts.Boundary != nil {
 		d.halt = d.opts.Boundary(point)
+		if d.halt != nil {
+			d.notifyHalt()
+		}
 	}
 	return d.halt
 }

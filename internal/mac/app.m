@@ -9,7 +9,8 @@
 // what Go last told it to show.
 @interface OAApp : NSObject <NSApplicationDelegate, NSMenuDelegate>
 - (void)show:(BOOL)recording last:(NSString *)last note:(NSString *)note;
-- (void)choices:(BOOL)open displays:(NSArray<NSDictionary *> *)displays area:(NSString *)area window:(NSString *)window folder:(NSString *)folder live:(BOOL)live judge:(NSString *)judge;
+- (void)choices:(BOOL)open canStop:(BOOL)canStop displays:(NSArray<NSDictionary *> *)displays area:(NSString *)area window:(NSString *)window folder:(NSString *)folder live:(BOOL)live judge:(NSString *)judge;
+- (BOOL)clockRunning;
 @end
 
 @implementation OAApp {
@@ -18,7 +19,7 @@
     NSDate *_since;
     BOOL _recording;
     NSString *_last, *_note;
-    BOOL _open;
+    BOOL _open, _canStop;
     NSArray<NSDictionary *> *_displays;
     NSString *_area, *_window, *_folder;
     BOOL _live;
@@ -49,6 +50,7 @@
     if (!recording && _recording) {
         [_clock invalidate];
         _clock = nil;
+        _since = nil;
     }
     _recording = recording;
     _last = last.length ? last : nil;
@@ -56,10 +58,11 @@
     [self draw];
 }
 
-- (void)choices:(BOOL)open displays:(NSArray<NSDictionary *> *)displays area:(NSString *)area window:(NSString *)window folder:(NSString *)folder live:(BOOL)live judge:(NSString *)judge {
+- (void)choices:(BOOL)open canStop:(BOOL)canStop displays:(NSArray<NSDictionary *> *)displays area:(NSString *)area window:(NSString *)window folder:(NSString *)folder live:(BOOL)live judge:(NSString *)judge {
     _live = live;
     _judge = judge;
     _open = open;
+    _canStop = canStop;
     _displays = displays;
     _area = area.length ? area : nil;
     _window = window.length ? window : nil;
@@ -83,12 +86,16 @@
     _item.button.toolTip = _recording ? @"On Air is recording" : @"On Air";
 }
 
+- (BOOL)clockRunning {
+    return _clock.isValid;
+}
+
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     // A picked window that has closed since is reported first, so this menu
     // shows what Go makes of it: Go's answer comes back on this thread.
     if (OAForgetClosedWindow()) onairEvent(ONAIR_WINDOW_CLOSED, "");
     [menu removeAllItems];
-    [self add:menu title:_recording ? @"Stop Recording" : @"Start Recording" action:_recording ? ONAIR_MENU_STOP : ONAIR_MENU_START enabled:YES];
+    [self add:menu title:_canStop ? @"Stop Recording" : @"Start Recording" action:_canStop ? ONAIR_MENU_STOP : ONAIR_MENU_START enabled:_canStop || _open];
     if (_note) {
         [menu addItem:[NSMenuItem separatorItem]];
         // A long note wraps over a few lines instead of widening the menu.
@@ -207,7 +214,7 @@ void onair_show(int recording, const char *last, const char *note) {
     }
 }
 
-void onair_choices(int open, const onair_choice *displays, int count, const char *area, const char *window, const char *folder, int live, const char *judge) {
+void onair_choices(int open, int can_stop, const onair_choice *displays, int count, const char *area, const char *window, const char *folder, int live, const char *judge) {
     // Go calls this from its own threads, which have no autorelease pool,
     // and what is autoreleased there stays until the thread ends, which Go's
     // threads don't.
@@ -226,9 +233,38 @@ void onair_choices(int open, const onair_choice *displays, int count, const char
         onMain(^{
             if (asked <= choicesDone) return;
             choicesDone = asked;
-            [app choices:open != 0 displays:list area:a window:w folder:f live:live != 0 judge:j];
+            [app choices:open != 0 canStop:can_stop != 0 displays:list area:a window:w folder:f live:live != 0 judge:j];
         });
     }
+}
+
+// Exercise the real bridge and menu without a status item or capture. Start
+// the clock first so a fault's Show must actually invalidate it.
+int onair_test_menu(int recording, int open, int can_stop, int *enabled, int *clock, int *quit) {
+    __block int action = 0;
+    dispatch_block_t run = ^{
+        @autoreleasepool {
+            OAApp *previous = app;
+            app = [[OAApp alloc] init];
+            onair_show(1, "", "");
+            onair_choices(open, can_stop, NULL, 0, "", "", "", 0, "");
+            onair_show(recording, "/saved/pieces", "Recording fault; quit and relaunch.");
+            NSMenu *menu = [[NSMenu alloc] init];
+            menu.autoenablesItems = NO;
+            [app menuNeedsUpdate:menu];
+            NSMenuItem *first = [menu itemAtIndex:0];
+            action = (int)first.tag;
+            *enabled = first.enabled;
+            *clock = [app clockRunning];
+            NSMenuItem *last = [menu itemAtIndex:menu.numberOfItems - 1];
+            *quit = last.tag == ONAIR_MENU_QUIT && last.enabled;
+            [app show:NO last:@"" note:@""];
+            app = previous;
+        }
+    };
+    if ([NSThread isMainThread]) run();
+    else dispatch_sync(dispatch_get_main_queue(), run);
+    return action;
 }
 
 void onair_reveal(const char *path) {

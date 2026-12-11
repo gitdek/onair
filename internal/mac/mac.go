@@ -432,8 +432,8 @@ type Choice struct {
 
 // Choices sets the part of the menu that picks what to record, names the
 // folder recordings go to, says whether Live Context is on, and names the
-// model asked about the call, if any.
-func Choices(open bool, displays []Choice, area, window, folder string, live bool, judge string) {
+// model asked about the call, if any. Stop is independent of the recording dot.
+func Choices(open, canStop bool, displays []Choice, area, window, folder string, live bool, judge string) {
 	C.onair_capture_selection(flag(open))
 	n := len(displays)
 	list := (*C.onair_choice)(C.malloc(C.size_t(max(n, 1)) * C.size_t(unsafe.Sizeof(C.onair_choice{}))))
@@ -453,7 +453,7 @@ func Choices(open bool, displays []Choice, area, window, folder string, live boo
 	defer C.free(unsafe.Pointer(w))
 	defer C.free(unsafe.Pointer(f))
 	defer C.free(unsafe.Pointer(j))
-	C.onair_choices(flag(open), list, C.int(n), a, w, f, flag(live), j)
+	C.onair_choices(flag(open), flag(canStop), list, C.int(n), a, w, f, flag(live), j)
 }
 
 // LiveAsk asks whether On Air may recognize speech, which macOS asks the
@@ -581,6 +581,12 @@ func frameSize(width, height, scale float64, rows int) (int, int) {
 func runMain(seconds float64) { C.onair_test_run_main(C.double(seconds)) }
 func waitMain()               { C.onair_test_wait_main() }
 func mallocInUse() int64      { return int64(C.onair_test_malloc_in_use()) }
+
+func testMenu(recording, open, canStop bool) (action int, enabled, clock, quit bool) {
+	var e, c, q C.int
+	a := C.onair_test_menu(flag(recording), flag(open), flag(canStop), &e, &c, &q)
+	return int(a), e != 0, c != 0, q != 0
+}
 
 // panelLayout lays out what the panel would show of a difference from the
 // record and cards, without a window, and says how tall it is and how

@@ -255,11 +255,17 @@ func (d *SessionDriver) save() (err error) {
 	k.Contexts = sessionMetadata(k.Contexts, k.Records)
 	k.Imports = sessionMetadata(k.Imports, k.Records)
 	k.CaptureIntents = sessionMetadata(k.CaptureIntents, k.Records)
+	return writeSessionRecord(d.root, k, d.at)
+}
+
+// Both ordinary saves and the halted driver's Stop replace one whole record.
+// The latter supplies no normal dispatch boundary and never saves d.core.
+func writeSessionRecord(root string, k sessionRecord, at func(string) error) error {
 	data, err := json.Marshal(k)
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(d.root, ".session.json.part")
+	tmp := filepath.Join(root, ".session.json.part")
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return err
@@ -273,7 +279,7 @@ func (d *SessionDriver) save() (err error) {
 	if n != len(data) {
 		return io.ErrShortWrite
 	}
-	if err = d.at("session/save-written"); err != nil {
+	if err = at("session/save-written"); err != nil {
 		return err
 	}
 	if err = f.Sync(); err != nil {
@@ -282,19 +288,19 @@ func (d *SessionDriver) save() (err error) {
 	if err = f.Close(); err != nil {
 		return err
 	}
-	if err = d.at("session/save-flushed"); err != nil {
+	if err = at("session/save-flushed"); err != nil {
 		return err
 	}
-	if err = os.Rename(tmp, filepath.Join(d.root, "session.json")); err != nil {
+	if err = os.Rename(tmp, filepath.Join(root, "session.json")); err != nil {
 		return err
 	}
-	if err = d.at("session/save-renamed"); err != nil {
+	if err = at("session/save-renamed"); err != nil {
 		return err
 	}
-	if err = syncSessionDir(d.root); err != nil {
+	if err = syncSessionDir(root); err != nil {
 		return err
 	}
-	return d.at("session/after-save")
+	return at("session/after-save")
 }
 
 func syncSessionDir(path string) error {

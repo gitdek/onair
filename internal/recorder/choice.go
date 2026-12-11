@@ -38,6 +38,7 @@ type Choices struct {
 	Live     bool     // whether Live Context is on
 	Judge    string   // the model asked about the call, or none
 	CanRetry bool     // a join or hand-over is waiting for a retry
+	CanStop  bool     // Stop is available independently of the recording dot
 }
 
 // Choice is a display in the menu.
@@ -161,6 +162,10 @@ func (a *App) WindowPicked(name string) {
 // canChoose says whether what is recorded may change now, and when it
 // can't, says why. The lock is held.
 func (a *App) canChoose() bool {
+	if a.sessionFault() != nil {
+		a.show()
+		return false
+	}
 	if a.state == idle {
 		return true
 	}
@@ -301,8 +306,9 @@ const ownFolder = "On Air's own folder, until one is picked"
 // choices is what the menu offers to record, and where recordings go. The
 // lock is held.
 func (a *App) choices() Choices {
-	c := Choices{Open: a.state == idle, Folder: ownFolder, Live: a.live, Judge: a.judge}
-	if a.sessions != nil {
+	canStop := a.state != idle || a.captureOutstanding && !a.captureStopSent
+	c := Choices{Open: a.state == idle && a.sessionFault() == nil, CanStop: canStop, Folder: ownFolder, Live: a.live, Judge: a.judge}
+	if a.sessions != nil && a.sessionFault() == nil {
 		c.CanRetry = a.sessions.canRetry()
 	}
 	if a.folder != "" {

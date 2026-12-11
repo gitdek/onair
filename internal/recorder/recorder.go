@@ -193,6 +193,17 @@ type App struct {
 	// preflight owns the outstanding microphone reply, even after its
 	// session is cancelled. Edge replies carry no identity.
 	preflight SessionToken
+
+	// These track actual edge calls, independently of the driver's dispatch
+	// claims, which may fault before or after invoking App.
+	captureOutstanding bool
+	captureStopSent    bool
+	captureCalls       []func()
+	captureDispatching bool
+	quitSent           bool
+	haltMu             sync.Mutex
+	haltStopSaved      bool
+	haltStopErr        error
 }
 
 // kept is what settings.json holds: what to record, and where recordings
@@ -412,10 +423,17 @@ func (a *App) keep() error {
 
 // show tells the edge what to say. The lock is held. A restart is part of
 // the recording, so the menu shows it as recording, and its clock keeps
-// counting from the recording's start. A driver halted on a fault will never
-// start the replacement, so then it doesn't.
+// counting from the recording's start. A halted driver cannot vouch for
+// recording; its fault stays visible through every later menu update.
 func (a *App) show() {
-	if a.state == idle || a.state == recording || a.state == stopping || a.sessions != nil && a.sessions.failed() != nil {
+	if err := a.sessionFault(); err != nil {
+		a.restarting = false
+		a.last = a.spool
+		a.edge.Show(false, a.last, join(a.haltNote(err), a.handed))
+		a.edge.Choices(a.choices())
+		return
+	}
+	if a.state == idle || a.state == recording || a.state == stopping {
 		a.restarting = false
 	}
 	restarting := a.restarting && (a.state == starting || a.state == asking)

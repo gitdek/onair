@@ -112,7 +112,7 @@ func (edge) Choices(c recorder.Choices) {
 	for _, d := range c.Displays {
 		displays = append(displays, mac.Choice{ID: d.ID, Title: d.Title, Picked: d.Picked})
 	}
-	mac.Choices(c.Open, displays, c.Area, c.Window, c.Folder, c.Live, c.Judge)
+	mac.Choices(c.Open, c.CanStop, displays, c.Area, c.Window, c.Folder, c.Live, c.Judge)
 }
 
 // screen is the Mac, as the live side asks things of it.

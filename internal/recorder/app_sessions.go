@@ -35,6 +35,10 @@ func (a *App) UseSessions(opts SessionOptions) (*SessionDriver, error) {
 	opts.Capture = a.sessionCapture
 	opts.Preflight = func(t SessionToken, c Config) {
 		a.mu.Lock()
+		if a.sessionFault() != nil || a.quitting || a.stopAsked {
+			a.mu.Unlock()
+			return
+		}
 		if !c.Microphone {
 			d := a.sessions
 			a.mu.Unlock()
@@ -58,7 +62,7 @@ func (a *App) UseSessions(opts SessionOptions) (*SessionDriver, error) {
 			a.edge.AskMicrophone()
 		}
 	}
-	opts.Quit = a.edge.Quit
+	opts.Quit = a.sessionQuit
 	opts.Legacy = nil
 	opts.Folder = func() string {
 		a.mu.Lock()
@@ -81,6 +85,7 @@ func (a *App) UseSessions(opts SessionOptions) (*SessionDriver, error) {
 	a.show()
 	a.mu.Unlock()
 	if err == nil {
+		d.watchHalt(func() { a.halted(d) })
 		d.progress = a.sessionProgress
 		d.mu.Lock()
 		d.kickLocked()
@@ -93,6 +98,12 @@ func (a *App) sessionMenu(action Action) {
 	d, err := a.UseSessions(SessionOptions{})
 	defer a.halted(d)
 	if err != nil || d.failed() != nil {
+		a.mu.Lock()
+		if action == Stop || action == Quit {
+			a.stopAsked = true
+			a.quitting = a.quitting || action == Quit
+		}
+		a.mu.Unlock()
 		return
 	}
 	a.mu.Lock()
@@ -173,23 +184,64 @@ func (a *App) sessionMenu(action Action) {
 
 func (a *App) sessionCapture(t SessionToken, mode int, c Config) {
 	a.mu.Lock()
+	if a.sessionFault() != nil {
+		a.mu.Unlock()
+		return
+	}
 	a.token = t
 	if mode == session.StartMode {
+		a.captureOutstanding, a.captureStopSent = true, false
 		a.asked, a.state = c, starting
 		if t.Attempt > 1 {
 			a.note = "Restarting…"
 			a.restarting = true
 		}
 	} else {
+		if !a.captureOutstanding || a.captureStopSent {
+			a.mu.Unlock()
+			return
+		}
+		a.captureStopSent = true
 		a.stopAsked, a.state = true, stopping
 		a.note = "Finishing…"
 	}
+	call := a.edge.Stop
+	if mode == session.StartMode {
+		call = func() { a.edge.Start(c) }
+	}
+	dispatch := a.queueCapture(call)
 	a.show()
 	a.mu.Unlock()
-	if mode == session.StartMode {
-		a.edge.Start(c)
-	} else {
-		a.edge.Stop()
+	if dispatch {
+		a.runCaptureCalls()
+	}
+}
+
+// The App lock is held. Claim one dispatcher before releasing it, so an
+// emergency Stop cannot overtake a Start that has not reached the edge yet.
+// Quit uses the same order. Callbacks may reenter App and queue the next call.
+func (a *App) queueCapture(call func()) bool {
+	a.captureCalls = append(a.captureCalls, call)
+	if a.captureDispatching {
+		return false
+	}
+	a.captureDispatching = true
+	return true
+}
+
+func (a *App) runCaptureCalls() {
+	for {
+		a.mu.Lock()
+		if len(a.captureCalls) == 0 {
+			a.captureDispatching = false
+			a.mu.Unlock()
+			return
+		}
+		call := a.captureCalls[0]
+		a.captureCalls[0] = nil
+		a.captureCalls = a.captureCalls[1:]
+		a.mu.Unlock()
+		call()
 	}
 }
 
@@ -206,6 +258,21 @@ func (a *App) Segment(opening bool, data []byte) {
 func (a *App) Event(event Event, message string) {
 	a.mu.Lock()
 	d, t := a.sessions, a.token
+	if event == Finished || event == Failed || event == MicrophoneFailed || event == TargetGone {
+		a.captureOutstanding = false
+	}
+	if a.sessionFault() != nil {
+		stop := event == PersonStopped && !a.stopAsked
+		if stop {
+			a.stopAsked = true
+		}
+		a.show()
+		a.mu.Unlock()
+		if stop {
+			a.halted(d)
+		}
+		return
+	}
 	defer a.halted(d)
 	if event == MicrophoneAllowed || event == MicrophoneRefused {
 		owner := a.preflight
@@ -376,20 +443,6 @@ func (a *App) Event(event Event, message string) {
 	if d.configure(t, c, context, false) == nil {
 		_ = d.Report(t, event, message)
 	}
-}
-
-// halted shows again, once the driver has stopped on a fault, a restart
-// it was preparing: the replacement will never start, so it isn't shown as
-// recording. The lock isn't held.
-func (a *App) halted(d *SessionDriver) {
-	if d == nil || d.failed() == nil {
-		return
-	}
-	a.mu.Lock()
-	if a.restarting {
-		a.show()
-	}
-	a.mu.Unlock()
 }
 
 func (a *App) withoutMicrophone(why string) bool {
