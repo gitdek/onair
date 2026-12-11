@@ -16,11 +16,15 @@ enum { kWaiting = 47 };
     CMTime _origin;      // the first frame's time on capture's clock
     CMTime _lastPicture; // on the recording's timeline
     BOOL _realTime;
+    NSCondition *_callbacks;
+    NSUInteger _inFlight;
+    BOOL _sealed, _finishing;
 }
 
 - (instancetype)initWithWidth:(int)width height:(int)height fps:(int)fps pieceSeconds:(double)seconds bitrate:(int)bitrate realTime:(BOOL)realTime {
     if (!(self = [super init])) return nil;
     _realTime = realTime;
+    _callbacks = [[NSCondition alloc] init];
     _sound = [NSMutableArray array];
     _waiting = [NSMutableArray array];
     _lastPicture = kCMTimeInvalid;
@@ -161,7 +165,13 @@ enum { kWaiting = 47 };
 }
 
 - (void)finish:(void (^)(NSError *error))done {
+    [_callbacks lock];
+    BOOL finishing = _finishing;
+    _finishing = YES;
+    [_callbacks unlock];
+    if (finishing) return;
     if (!_started || _writer.status != AVAssetWriterStatusWriting) {
+        [self seal];
         done(_writer.error);
         return;
     }
@@ -179,8 +189,17 @@ enum { kWaiting = 47 };
     for (AVAssetWriterInput *input in _sound) [input markAsFinished];
     AVAssetWriter *writer = _writer;
     [writer finishWritingWithCompletionHandler:^{
+        [self seal];
         done(writer.status == AVAssetWriterStatusCompleted ? nil : writer.error);
     }];
+}
+
+- (void)seal {
+    [_callbacks lock];
+    _sealed = YES;
+    while (_inFlight) [_callbacks wait];
+    [_callbacks unlock];
+    _writer.delegate = nil;
 }
 
 - (NSError *)error {
@@ -188,7 +207,18 @@ enum { kWaiting = 47 };
 }
 
 - (void)assetWriter:(AVAssetWriter *)writer didOutputSegmentData:(NSData *)data segmentType:(AVAssetSegmentType)type segmentReport:(AVAssetSegmentReport *)report {
+    [_callbacks lock];
+    if (_sealed) {
+        [_callbacks unlock];
+        return;
+    }
+    _inFlight++;
+    [_callbacks unlock];
     onairPiece(type == AVAssetSegmentTypeInitialization ? 0 : 1, (void *)data.bytes, (long)data.length);
+    [_callbacks lock];
+    _inFlight--;
+    [_callbacks broadcast];
+    [_callbacks unlock];
 }
 
 @end

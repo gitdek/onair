@@ -22,4 +22,6 @@
 // hole the track would close up.
 - (BOOL)appendSound:(CMSampleBufferRef)samples track:(int)track;
 - (void)finish:(void (^)(NSError *error))done;
+// Wait for accepted delegate calls and seal all later ones before completion.
+- (void)seal;
 @end

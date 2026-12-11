@@ -204,7 +204,7 @@ func TestApp56CaptureEvidence(t *testing.T) {
 	if starts, stops, _, _ := p.edge.counts(); starts != 0 || stops != 0 {
 		t.Fatal("metadata enabled automatic restart")
 	}
-	if p.d.Snapshot().Core.Control.RetryLimit != 0 || !reflect.DeepEqual(e, evidenceApp56(t, dir)) || len(p.notes("end")) != 0 {
+	if p.d.Snapshot().Core.Control.RetryLimit != 3 || !reflect.DeepEqual(e, evidenceApp56(t, dir)) || len(p.notes("end")) != 0 {
 		t.Fatal("launch changed evidence or repeated the acknowledged end")
 	}
 }

@@ -205,15 +205,45 @@ BOOL OAWindowOpen(CGWindowID window) {
 // OAPicker shows the system's picker for one window, and keeps what it
 // hands back: the only way to record that window, until On Air quits.
 @interface OAPicker : NSObject <SCContentSharingPickerObserver>
-@property(readonly) SCContentFilter *filter;
-@property(readonly) CGWindowID window;
+@property(nonatomic, strong) SCContentFilter *filter;
+@property(nonatomic) CGWindowID window;
 - (void)present;
+- (void)done;
 - (void)forget;
 @end
 
-@implementation OAPicker
+static BOOL selectionOpen = YES;
+static NSUInteger selectionGeneration;
+static OAPicker *picker;
+
+// Called synchronously when Go locks selection, before it can ask for capture.
+// Invalidate an outstanding picker reply as well as hiding the menu choices.
+void onair_capture_selection(int open) {
+    BOOL locked;
+    @synchronized(OAPicker.class) {
+        locked = selectionOpen && !open;
+        if (locked) selectionGeneration++;
+        selectionOpen = open != 0;
+    }
+    if (locked) dispatch_async(dispatch_get_main_queue(), ^{
+        @synchronized(OAPicker.class) {
+            if (selectionOpen) return;
+        }
+        [picker done];
+    });
+}
+
+@implementation OAPicker {
+    BOOL _presented;
+    NSUInteger _generation;
+}
 
 - (void)present {
+    @synchronized(OAPicker.class) {
+        if (!selectionOpen || _presented) return;
+        _generation = selectionGeneration;
+        _presented = YES;
+    }
     SCContentSharingPicker *picker = SCContentSharingPicker.sharedPicker;
     SCContentSharingPickerConfiguration *c = [[SCContentSharingPickerConfiguration alloc] init];
     c.allowedPickerModes = SCContentSharingPickerModeSingleWindow;
@@ -228,6 +258,8 @@ BOOL OAWindowOpen(CGWindowID window) {
 
 // Done puts the picker away, so the system offers no more of it.
 - (void)done {
+    if (!_presented) return;
+    _presented = NO;
     SCContentSharingPicker *picker = SCContentSharingPicker.sharedPicker;
     [picker removeObserver:self];
     picker.active = NO;
@@ -240,14 +272,20 @@ BOOL OAWindowOpen(CGWindowID window) {
 
 - (void)contentSharingPicker:(SCContentSharingPicker *)picker didUpdateWithFilter:(SCContentFilter *)filter forStream:(SCStream *)stream {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self->_presented) return;
         [self done];
         SCWindow *window = filter.includedWindows.firstObject;
+        @synchronized(OAPicker.class) {
+            if (!selectionOpen || self->_generation != selectionGeneration) return;
+            if (window) {
+                self->_filter = filter;
+                self->_window = window.windowID;
+            }
+        }
         if (!window) {
             onairEvent(ONAIR_PICKER_FAILED, "it handed back no window.");
             return;
         }
-        self->_filter = filter;
-        self->_window = window.windowID;
         NSString *app = window.owningApplication.applicationName, *title = window.title;
         NSString *name = app.length && title.length ? [NSString stringWithFormat:@"%@ — %@", app, title] : (title.length ? title : app);
         onairWindow((char *)(name ?: @"").UTF8String);
@@ -263,18 +301,26 @@ BOOL OAWindowOpen(CGWindowID window) {
 - (void)contentSharingPickerStartDidFailWithError:(NSError *)error {
     NSString *why = error.localizedDescription ?: @"no reason was given.";
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self->_presented) return;
         [self done];
+        @synchronized(OAPicker.class) {
+            if (!selectionOpen || self->_generation != selectionGeneration) return;
+        }
         onairEvent(ONAIR_PICKER_FAILED, (char *)why.UTF8String);
     });
 }
 
 @end
 
-static OAPicker *picker;
-
 void onair_select_window(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!picker) picker = [[OAPicker alloc] init];
+        // Each presentation owns its callbacks. A late reply to an earlier
+        // picker cannot use the next presentation's generation or target.
+        [picker done];
+        OAPicker *next = [[OAPicker alloc] init];
+        next.filter = picker.filter;
+        next.window = picker.window;
+        picker = next;
         [picker present];
     });
 }

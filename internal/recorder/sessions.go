@@ -12,6 +12,7 @@ import (
 )
 
 const sessionCapacity = 65536
+const sessionRetries = 3
 
 // SessionToken belongs to one capture request, including the launch that made
 // it. The host must kill old capture before opening another driver on its spool.
@@ -95,6 +96,7 @@ type SessionDriver struct {
 	captureReady  bool
 	captureSent   bool
 	stopSent      bool
+	draining      SessionToken
 	disk          *diskGuard
 	startCheck    uint64
 	quitting      bool
@@ -162,7 +164,7 @@ func (a *App) openSessions(opts SessionOptions, integrated bool) (*SessionDriver
 			}
 		}
 	}
-	d := &SessionDriver{integrated: integrated, root: root, opts: opts, core: session.New(sessionCapacity, 0), handles: make(map[string]*sessionPieces)}
+	d := &SessionDriver{integrated: integrated, root: root, opts: opts, core: session.New(sessionCapacity, sessionRetries), handles: make(map[string]*sessionPieces)}
 	if d.opts.Display == nil {
 		d.opts.Display = func(n SessionNotice) error {
 			if edge == nil {

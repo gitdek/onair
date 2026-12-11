@@ -137,6 +137,7 @@ func (f *fixture) newApp() *App {
 	if err := app.SetFreeSpaceReader(ampleSpace); err != nil {
 		f.t.Fatal(err)
 	}
+	app.Displays([]Display{builtIn, wide})
 	// Launch maintenance may outlive a test's last capture assertion. Drain
 	// each App before TempDir removes files its worker still owns.
 	f.t.Cleanup(func() { f.idle(app) })
@@ -318,6 +319,10 @@ func TestCaptureThatStopsByItselfKeepsWhatItRecorded(t *testing.T) {
 	f := newFixture(t)
 	f.record(f.app, "one|")
 	f.app.Event(Failed, "capture stopped: the display went away.")
+	if starts, _, _ := f.edge.counts(); starts != 2 {
+		t.Fatal("unexpected capture end did not request a replacement")
+	}
+	f.app.Event(TargetGone, "the established display went away.")
 	f.idle(f.app)
 	names := f.files()
 	if len(names) != 1 {
@@ -616,6 +621,11 @@ func TestARecordingWithoutTheMicrophoneThatStopsByItselfSaysBoth(t *testing.T) {
 	f.app.Segment(true, fixtureOpening())
 	f.app.Segment(false, fixtureMedia("one|"))
 	f.app.Event(Failed, "capture stopped: the display went away.")
+	f.app.Event(MicrophoneAllowed, "")
+	if starts, _, _ := f.edge.counts(); starts != 3 {
+		t.Fatal("unexpected capture end did not request a replacement")
+	}
+	f.app.Event(TargetGone, "the established display went away.")
 	f.idle(f.app)
 	s := f.edge.latest()
 	if !strings.Contains(s.note, "the display went away") || !strings.HasSuffix(s.note, f.handed("The microphone wasn't recorded: no microphone was found.")) {

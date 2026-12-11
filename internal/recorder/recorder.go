@@ -157,6 +157,7 @@ type App struct {
 	// unheard is what capture said came from the microphone instead of its
 	// sound, until its sound comes.
 	unheard string
+	gaps    string // measured interruptions of this recording
 
 	displays []Display // connected, as the edge last reported
 	picked   picked    // the display and area to record, remembered
@@ -304,7 +305,7 @@ func (a *App) recordingNote() string {
 	case a.unheard != "":
 		mic = "The microphone isn't being heard: " + a.unheard + " If macOS asked about the microphone, allow it, then stop and start again. Otherwise check that it's plugged in and not muted."
 	}
-	return join(a.fallback.now(), mic)
+	return join(a.fallback.now(), mic, a.gaps)
 }
 
 // destination is the folder recordings go to: the one picked, or On Air's

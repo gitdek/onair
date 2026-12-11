@@ -9,6 +9,20 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import "_cgo_export.h"
 
+// A permission-free stream for the callback regression. It deliberately
+// repeats stop completion; the capture must finish its writer only once.
+@interface OADrainStream : NSObject
+@property(nonatomic) int stops;
+@end
+@implementation OADrainStream
+- (void)stopCaptureWithCompletionHandler:(void (^)(NSError *))done {
+    self.stops++;
+    done(nil);
+    done(nil);
+}
+- (BOOL)removeStreamOutput:(id)output type:(SCStreamOutputType)type error:(NSError **)error { return YES; }
+@end
+
 // OACapture takes picture and sound from ScreenCaptureKit, of the display, the
 // area of one or the window Go asks for, with the microphone when it is asked
 // for, and gives them to the writer: the picture as it comes, and the two
@@ -19,6 +33,11 @@
 @interface OACapture : NSObject <SCStreamOutput, SCStreamDelegate>
 - (void)start:(onair_config)cfg display:(NSString *)display window:(SCContentFilter *)filter id:(CGWindowID)window;
 - (void)stop;
+- (void)interrupt;
+- (void)startupReply:(NSError *)failed;
+- (void)end:(int)code why:(NSString *)why;
+- (void)testEnd:(int)code stream:(OADrainStream *)stream;
+- (BOOL)testLate;
 @end
 
 static void report(int code, NSString *text) {
@@ -84,6 +103,9 @@ static BOOL OAHasSound(CMSampleBufferRef samples) {
     CMTime _clockOffset;    // the stream's clock minus the host's
     BOOL _windowed;         // recording a window
     BOOL _stopping, _ended;
+    BOOL _startPending, _stopPending, _streamStopped, _writerFinishing;
+    int _endCode;
+    NSString *_endWhy;
     CMTime _startedAt;      // when capture started, on the host's clock
     long _micBuffers;       // buffers that came from the microphone
     BOOL _micHeard;         // one of them held sound
@@ -106,6 +128,7 @@ static BOOL OAHasSound(CMSampleBufferRef samples) {
     _cfg = cfg;
     if (cfg.window) {
         dispatch_async(_queue, ^{
+            if (self->_stopping || self->_ended) return;
             if (!filter || !OAWindowOpen(window)) {
                 [self end:ONAIR_TARGET_GONE why:@"the picked window is gone."];
                 return;
@@ -122,6 +145,7 @@ static BOOL OAHasSound(CMSampleBufferRef samples) {
     BOOL leaveOutOwn = cfg.leaveOutOwn != 0;
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:!leaveOutOwn completionHandler:^(SCShareableContent *content, NSError *error) {
         dispatch_async(self->_queue, ^{
+            if (self->_stopping || self->_ended) return;
             if (error || content.displays.count == 0) {
                 // Without the permission macOS answers with an error, having
                 // shown its own request the first time.
@@ -170,11 +194,13 @@ static BOOL OAHasSound(CMSampleBufferRef samples) {
 // MicrophoneThen goes on once the microphone can be recorded, when it is
 // asked for, and reports why when it can't.
 - (void)microphoneThen:(dispatch_block_t)next {
+    if (_stopping || _ended) return;
     if (!_cfg.microphone) {
         next();
         return;
     }
     [self microphone:^(NSString *why) {
+        if (self->_stopping || self->_ended) return;
         if (why) {
             [self end:ONAIR_MICROPHONE_FAILED why:why];
             return;
@@ -206,7 +232,7 @@ static BOOL OAHasSound(CMSampleBufferRef samples) {
 // Begin captures what filter shows, of a size in points: all of it, or an
 // area of a display.
 - (void)begin:(SCContentFilter *)filter size:(CGSize)points scale:(double)scale area:(CGRect)area {
-    if (_ended) return;
+    if (_stopping || _ended) return;
     onair_frame_size(points.width, points.height, scale, _cfg.rows, &_width, &_height);
 
     SCStreamConfiguration *c = [[SCStreamConfiguration alloc] init];
@@ -240,33 +266,42 @@ static BOOL OAHasSound(CMSampleBufferRef samples) {
         [self end:ONAIR_MICROPHONE_FAILED why:[NSString stringWithFormat:@"its sound couldn't be taken: %@", error.localizedDescription]];
         return;
     }
+    _startPending = YES;
     [_stream startCaptureWithCompletionHandler:^(NSError *failed) {
         dispatch_async(self->_queue, ^{
-            if (failed && self->_cfg.microphone) {
-                // Go hears that the microphone was asked for, and decides
-                // what comes next.
-                [self end:ONAIR_MICROPHONE_FAILED why:[NSString stringWithFormat:@"capture didn't start with it: %@", failed.localizedDescription]];
-                return;
-            }
-            if (failed) {
-                [self end:[NSString stringWithFormat:@"capture didn't start: %@", failed.localizedDescription]];
-                return;
-            }
-            // Twice a second, see that the picture and the sound keep moving.
-            self->_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self->_queue);
-            dispatch_source_set_timer(self->_timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), NSEC_PER_SEC / 2, NSEC_PER_SEC / 20);
-            dispatch_source_set_event_handler(self->_timer, ^{
-                [self keepMoving];
-            });
-            dispatch_resume(self->_timer);
-            self->_startedAt = CMClockGetTime(CMClockGetHostTimeClock());
-            report(ONAIR_STARTED, [NSString stringWithFormat:@"%d by %d%@", self->_width, self->_height, self->_cfg.microphone ? @", with the microphone" : @""]);
+            [self startupReply:failed];
         });
     }];
 }
 
+- (void)startupReply:(NSError *)failed {
+    if (!_startPending || _ended) return;
+    _startPending = NO;
+    if (_stopping) {
+        if (!failed) _streamStopped = NO;
+        [self stopAndFinish];
+        return;
+    }
+    if (failed && _cfg.microphone) {
+        [self end:ONAIR_MICROPHONE_FAILED why:[NSString stringWithFormat:@"capture didn't start with it: %@", failed.localizedDescription]];
+        return;
+    }
+    if (failed) {
+        [self end:[NSString stringWithFormat:@"capture didn't start: %@", failed.localizedDescription]];
+        return;
+    }
+    _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
+    dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), NSEC_PER_SEC / 2, NSEC_PER_SEC / 20);
+    dispatch_source_set_event_handler(_timer, ^{
+        [self keepMoving];
+    });
+    dispatch_resume(_timer);
+    _startedAt = CMClockGetTime(CMClockGetHostTimeClock());
+    report(ONAIR_STARTED, [NSString stringWithFormat:@"%d by %d%@", _width, _height, _cfg.microphone ? @", with the microphone" : @""]);
+}
+
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)samples ofType:(SCStreamOutputType)type {
-    if (_ended || !CMSampleBufferIsValid(samples)) return;
+    if (_ended || _stopping || stream != _stream || !CMSampleBufferIsValid(samples)) return;
     if (type == SCStreamOutputTypeAudio || type == SCStreamOutputTypeMicrophone) {
         if (type == SCStreamOutputTypeMicrophone) [self listen:samples];
         // Sound before the first whole frame has no timeline yet, and is
@@ -298,6 +333,7 @@ static BOOL OAHasSound(CMSampleBufferRef samples) {
     if (_stopping) return;
     if (!_writer) {
         OAWriter *writer = [[OAWriter alloc] initWithWidth:_width height:_height fps:_cfg.fps pieceSeconds:_cfg.pieceSeconds bitrate:_cfg.videoBitrate realTime:YES];
+        _writer = writer;
         OAMixer *mixer = [[OAMixer alloc] initWithSources:_cfg.microphone ? 2 : 1 sink:^(CMSampleBufferRef samples) {
             [writer appendSound:samples track:0];
         }];
@@ -324,6 +360,7 @@ static BOOL OAHasSound(CMSampleBufferRef samples) {
 // Listen notes that a buffer came from the microphone, and whether any has
 // held sound. Once one has, after Go was told none had, Go hears that it came.
 - (void)listen:(CMSampleBufferRef)samples {
+    if (_stopping || _ended) return;
     _micBuffers++;
     if (_micHeard || !OAHasSound(samples)) return;
     _micHeard = YES;
@@ -333,7 +370,7 @@ static BOOL OAHasSound(CMSampleBufferRef samples) {
 // CheckMicrophone tells Go, once, when the microphone was asked for and none
 // of its sound has come in the time Go gave it, and what came instead.
 - (void)checkMicrophone {
-    if (!_cfg.microphone || _cfg.quietSeconds <= 0 || _micHeard || _micQuietSaid || !CMTIME_IS_VALID(_startedAt)) return;
+    if (_stopping || _ended || !_cfg.microphone || _cfg.quietSeconds <= 0 || _micHeard || _micQuietSaid || !CMTIME_IS_VALID(_startedAt)) return;
     if (CMTimeGetSeconds(CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), _startedAt)) < _cfg.quietSeconds) return;
     _micQuietSaid = YES;
     report(ONAIR_MICROPHONE_QUIET, _micBuffers ? @"only silence came from it." : @"nothing came from it.");
@@ -353,21 +390,13 @@ static BOOL OAHasSound(CMSampleBufferRef samples) {
 
 - (void)stop {
     dispatch_async(_queue, ^{
-        if (self->_ended || self->_stopping) return;
-        self->_stopping = YES;
-        SCStream *stream = self->_stream;
-        void (^finish)(void) = ^{
-            dispatch_async(self->_queue, ^{
-                [self finish:nil];
-            });
-        };
-        if (stream) {
-            [stream stopCaptureWithCompletionHandler:^(NSError *error) {
-                finish();
-            }];
-        } else {
-            finish();
-        }
+        [self end:ONAIR_FINISHED why:nil];
+    });
+}
+
+- (void)interrupt {
+    dispatch_async(_queue, ^{
+        [self end:ONAIR_FAILED why:@"ScreenCaptureKit interrupted by the in-process check."];
     });
 }
 
@@ -375,7 +404,7 @@ static BOOL OAHasSound(CMSampleBufferRef samples) {
 // the window closing, and Go decides what follows.
 - (void)streamDidBecomeInactive:(SCStream *)stream {
     dispatch_async(_queue, ^{
-        if (self->_ended || self->_stopping || !self->_windowed) return;
+        if (self->_ended || self->_stopping || stream != self->_stream || !self->_windowed) return;
         report(ONAIR_WINDOW_CLOSED, @"");
     });
 }
@@ -384,22 +413,28 @@ static BOOL OAHasSound(CMSampleBufferRef samples) {
 // taken back, or capture failed.
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     dispatch_async(_queue, ^{
-        if (self->_ended || self->_stopping) return;
-        self->_stopping = YES;
-        [self finish:[NSString stringWithFormat:@"capture stopped: %@", error.localizedDescription ?: @"no reason given"]];
+        if (self->_ended || self->_stopping || stream != self->_stream) return;
+        self->_streamStopped = YES;
+        [self end:[NSString stringWithFormat:@"capture stopped: %@", error.localizedDescription ?: @"no reason given"]];
     });
 }
 
 // Close the writer, so the last segment is handed over, then say how it ended.
-- (void)finish:(NSString *)why {
-    if (_ended) return;
-    if (_timer) {
-        dispatch_source_cancel(_timer);
-        _timer = nil;
-    }
+- (void)finishWriter {
+    if (_ended || _writerFinishing) return;
+    _writerFinishing = YES;
+    // Queued samples and delegates now see _stopping. Remove the stream's
+    // outputs too; writer completion drains every accepted Go media callback.
+    [_stream removeStreamOutput:self type:SCStreamOutputTypeScreen error:nil];
+    [_stream removeStreamOutput:self type:SCStreamOutputTypeAudio error:nil];
+    if (_cfg.microphone) [_stream removeStreamOutput:self type:SCStreamOutputTypeMicrophone error:nil];
     OAWriter *writer = _writer;
     if (!writer) {
-        [self end:why ?: @"nothing was recorded: no frame arrived"];
+        if (!_endWhy && _endCode == ONAIR_FINISHED) {
+            _endCode = ONAIR_FAILED;
+            _endWhy = @"nothing was recorded: no frame arrived";
+        }
+        [self reportEnd:@""];
         return;
     }
     // Capture has stopped. The sound the mixer still holds goes in before
@@ -409,19 +444,17 @@ static BOOL OAHasSound(CMSampleBufferRef samples) {
     _mixer = nil;
     [writer finish:^(NSError *error) {
         dispatch_async(self->_queue, ^{
+            if (self->_ended) return;
             // What the writer and the mixer left out, if anything, goes with
             // the last word, so Go can say it.
             long frames = writer.droppedFrames, sound = writer.droppedSound, mixed = mixer.late + mixer.early;
             NSString *left = frames || sound || mixed ? [NSString stringWithFormat:@"%ld frames and %ld sound buffers were dropped, and %ld frames of sound came too late or too early to mix.", frames, sound, mixed] : nil;
-            NSString *said = why;
-            if (!said && error) said = [NSString stringWithFormat:@"the last piece wasn't written: %@", error.localizedDescription];
-            if (said) {
-                [self end:left ? [NSString stringWithFormat:@"%@ %@", said, left] : said];
-                return;
+            if (error) {
+                NSString *why = [NSString stringWithFormat:@"the last piece wasn't written: %@", error.localizedDescription];
+                self->_endWhy = self->_endWhy ? [NSString stringWithFormat:@"%@ %@", self->_endWhy, why] : why;
+                if (self->_endCode == ONAIR_FINISHED) self->_endCode = ONAIR_FAILED;
             }
-            self->_ended = YES;
-            [self letGo];
-            report(ONAIR_FINISHED, left ?: @"");
+            [self reportEnd:left];
         });
     }];
 }
@@ -431,14 +464,41 @@ static BOOL OAHasSound(CMSampleBufferRef samples) {
 }
 
 - (void)end:(int)code why:(NSString *)why {
-    if (_ended) return;
-    _ended = YES;
+    if (_ended || _stopping) return;
+    _stopping = YES;
+    _endCode = code;
+    _endWhy = [why copy];
     if (_timer) {
         dispatch_source_cancel(_timer);
         _timer = nil;
     }
+    // A late successful startup still owns a stream. Wait for its reply,
+    // stop that stream, then drain its writer before exposing terminality.
+    if (!_startPending) [self stopAndFinish];
+}
+
+- (void)stopAndFinish {
+    if (_ended || _stopPending) return;
+    _stopPending = YES;
+    if (_stream && !_streamStopped) {
+        [_stream stopCaptureWithCompletionHandler:^(NSError *error) {
+            dispatch_async(self->_queue, ^{
+                self->_streamStopped = YES;
+                [self finishWriter];
+            });
+        }];
+    } else {
+        [self finishWriter];
+    }
+}
+
+- (void)reportEnd:(NSString *)left {
+    if (_ended) return;
+    _ended = YES;
+    NSString *why = _endWhy ?: @"";
+    if (left.length) why = why.length ? [NSString stringWithFormat:@"%@ %@", why, left] : left;
     [self letGo];
-    report(code, why);
+    report(_endCode, why);
 }
 
 // Drop what capture held.
@@ -448,7 +508,42 @@ static BOOL OAHasSound(CMSampleBufferRef samples) {
         _last = NULL;
     }
     _mixer = nil;
+    _writer = nil;
     _stream = nil;
+}
+
+- (void)testEnd:(int)code stream:(OADrainStream *)stream {
+    dispatch_sync(_queue, ^{
+        self->_stream = (SCStream *)stream;
+        self->_writer = [[OAWriter alloc] initWithWidth:64 height:64 fps:15 pieceSeconds:4 bitrate:100000 realTime:YES];
+        self->_startPending = YES;
+        self->_cfg.microphone = 1;
+        self->_cfg.quietSeconds = 0.001;
+        self->_startedAt = kCMTimeZero;
+        [self end:code why:@"injected interruption"];
+        // An early failure cannot release ownership before startup settles.
+        if (self->_ended || stream.stops) report(ONAIR_STARTED, @"premature terminality");
+        [self startupReply:nil];
+        [self startupReply:nil];
+    });
+}
+
+- (BOOL)testLate {
+    __block BOOL sealed;
+    dispatch_sync(_queue, ^{
+        sealed = self->_ended && !self->_timer && !self->_writer && !self->_stream;
+        [self startupReply:nil];
+        [self keepMoving];
+        [self checkMicrophone];
+        [self finishWriter];
+        [self end:ONAIR_FAILED why:@"duplicate terminality"];
+        [self stream:nil didOutputSampleBuffer:NULL ofType:SCStreamOutputTypeAudio];
+    });
+    [self stream:nil didStopWithError:nil];
+    [self streamDidBecomeInactive:nil];
+    [self stop];
+    dispatch_sync(_queue, ^{});
+    return sealed;
 }
 
 @end
@@ -485,6 +580,12 @@ void onair_stop(void) {
     });
 }
 
+void onair_test_interrupt_capture(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [current interrupt];
+    });
+}
+
 void onair_ask_microphone(void) {
     // Go asks with its lock held, so the answer comes after this returns,
     // even when macOS knows it already.
@@ -499,3 +600,30 @@ void onair_ask_microphone(void) {
         report(status == AVAuthorizationStatusAuthorized ? ONAIR_MICROPHONE_ALLOWED : ONAIR_MICROPHONE_REFUSED, @"");
     });
 }
+
+// These seams exercise the same native drain without screen or microphone
+// permission. Go supplies the ordinary Handler, including a blocked Segment.
+void *onair_test_writer_new(void) {
+    return (__bridge_retained void *)[[OAWriter alloc] initWithWidth:64 height:64 fps:15 pieceSeconds:4 bitrate:100000 realTime:YES];
+}
+
+void onair_test_writer_piece(void *handle) {
+    OAWriter *writer = (__bridge OAWriter *)handle;
+    [writer assetWriter:nil didOutputSegmentData:[@"owned media" dataUsingEncoding:NSUTF8StringEncoding] segmentType:AVAssetSegmentTypeSeparable segmentReport:nil];
+}
+
+void onair_test_writer_finish(void *handle) {
+    [(__bridge OAWriter *)handle finish:^(NSError *error) { report(ONAIR_FINISHED, @""); }];
+}
+
+void onair_test_release(void *handle) { CFBridgingRelease(handle); }
+
+void *onair_test_capture_new(int code) {
+    OACapture *capture = [[OACapture alloc] init];
+    OADrainStream *stream = [[OADrainStream alloc] init];
+    [capture testEnd:code stream:stream];
+    if (stream.stops != 1) report(ONAIR_STARTED, @"stream was not stopped exactly once");
+    return (__bridge_retained void *)capture;
+}
+
+int onair_test_capture_late(void *handle) { return [(__bridge OACapture *)handle testLate]; }

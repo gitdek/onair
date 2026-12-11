@@ -155,6 +155,7 @@ func (p *rig49) time(at time.Time) { p.mu.Lock(); p.at = at; p.mu.Unlock() }
 func (p *rig49) fresh() {
 	p.edge = &edge49{}
 	p.app = New(p.edge, p.config, p.root, p.out, p.settings, p.clock)
+	p.app.Displays([]Display{builtIn, wide})
 	must45(p.t, p.app.SetFreeSpaceReader(ampleSpace))
 	p.mu.Lock()
 	p.notices = nil
@@ -305,7 +306,7 @@ func TestApp49DefaultWriterPath(t *testing.T) {
 	p.app.Menu(Start)
 	// This first assertion uses only the unchanged normal entry points.
 	k := saved45(t, p.root)
-	if k.NextID != 2 || k.Records[1].Phase != session.Starting || k.Capacity != 65536 || k.RetryLimit != 0 {
+	if k.NextID != 2 || k.Records[1].Phase != session.Starting || k.Capacity != 65536 || k.RetryLimit != 3 {
 		t.Fatalf("ordinary Start bypassed the session core: %+v", k)
 	}
 	dir := k.Directories[1]
@@ -591,9 +592,11 @@ func TestApp49AutomaticStopsAndEmptyFailure(t *testing.T) {
 	p.feed(1)
 	p.app.Event(Failed, "capture disappeared")
 	p.wait()
-	if starts, _, _, _ := p.edge.counts(); starts != 3 {
-		t.Fatal("unexpected capture end restarted capture")
+	if starts, _, _, _ := p.edge.counts(); starts != 4 {
+		t.Fatal("unexpected capture end did not restart capture")
 	}
+	p.app.Event(Failed, "replacement startup failed")
+	p.wait()
 	if n := p.endNotice(3); n.Result.Outcome != session.Handed || !strings.Contains(n.Text, "capture disappeared") {
 		t.Fatal("unexpected end lost media or reason")
 	}

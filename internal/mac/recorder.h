@@ -100,6 +100,17 @@ void onair_ask_microphone(void);
 void onair_start(onair_config cfg);
 // Stop ends capture. ONAIR_FINISHED follows the last segment.
 void onair_stop(void);
+// Lock the retained picker target throughout capture and its replacements.
+void onair_capture_selection(int open);
+// Permission-free regression seams for native callback draining and sealing.
+void *onair_test_writer_new(void);
+void onair_test_writer_piece(void *handle);
+void onair_test_writer_finish(void *handle);
+void onair_test_release(void *handle);
+void *onair_test_capture_new(int code);
+int onair_test_capture_late(void *handle);
+// For a person's debugger check: stop the real stream as an unexpected end.
+void onair_test_interrupt_capture(void);
 
 // Selftest writes segments from made-up frames and sound through the same
 // writer, with no capture, and returns once the last one was handed over.

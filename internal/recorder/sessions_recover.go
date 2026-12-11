@@ -165,7 +165,7 @@ func (d *SessionDriver) restore() error {
 		if id != 0 && k.Version == 2 {
 			intent := d.kept.CaptureIntents[id]
 			for _, capture := range k.Captures {
-				if !capture.RequestedAt.IsZero() && (!intent.TargetKnown || capture.Attempt != intent.Token.Attempt || !capture.RequestedAt.Equal(intent.RequestedAt)) {
+				if capture.Attempt > intent.Token.Attempt || !capture.RequestedAt.IsZero() && (!intent.TargetKnown || capture.Attempt == intent.Token.Attempt && !capture.RequestedAt.Equal(intent.RequestedAt)) {
 					return fmt.Errorf("%s doesn't match its session capture intent", dir)
 				}
 			}
@@ -201,12 +201,29 @@ func (d *SessionDriver) restore() error {
 			}
 		}
 	}
+	// All envelopes have passed the read-only check. Migrate the old zero
+	// policy, but explicitly stop interrupted sessions before ResumeOrClose.
+	d.kept.RetryLimit = sessionRetries
 	d.core.Control.Online = false
 	d.core.Launch()
+	d.kept.Launch++
+	if err := os.MkdirAll(d.root, 0o700); err != nil {
+		return err
+	}
+	if err := d.save(); err != nil {
+		return err
+	}
 	for i, r := range d.core.Records {
 		if r.Phase == session.Retry {
+			d.core.Stop(i+1, 0)
+			if err := d.save(); err != nil {
+				return err
+			}
 			if !d.core.ResumeOrClose(i + 1) {
 				return errors.New("the session core refused launch closure")
+			}
+			if err := d.save(); err != nil {
+				return err
 			}
 		}
 	}
@@ -215,11 +232,10 @@ func (d *SessionDriver) restore() error {
 			return err
 		}
 	}
-	d.kept.Launch++
-	if err := os.MkdirAll(d.root, 0o700); err != nil {
-		return err
+	if len(adopting) != 0 {
+		return d.save()
 	}
-	return d.save()
+	return nil
 }
 
 func validSessionJoinedName(name string) bool {
