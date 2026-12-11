@@ -225,8 +225,13 @@ func (d *SessionDriver) stop(id int, reason string, quit bool, owner SessionToke
 	if c.ID != 0 && (id == 0 || id == c.ID) {
 		if d.preflight || !d.captureSent {
 			// Capture has never been invoked. Startup refusal is the core's
-			// permanent close for this accepted, cancelled request.
-			d.addReason(c.ID, "Preflight was cancelled before capture started.")
+			// permanent close for this accepted, cancelled request. After a
+			// restart, earlier attempts recorded: only the restart stopped.
+			words := "Preflight was cancelled before capture started."
+			if d.core.Records[c.ID-1].Retries > 0 {
+				words = "The recording was stopped while capture was restarting."
+			}
+			d.addReason(c.ID, words)
 			d.core.CaptureFailed(c.ID, c.ID)
 			d.endDisk()
 			d.preflight = false
@@ -263,6 +268,7 @@ func (d *SessionDriver) stop(id int, reason string, quit bool, owner SessionToke
 // Report uses CaptureFailed only for startup. Failed while live or stopping is
 // a dead capture, just like Finished, and goes through CaptureEnded and the
 // configured ResumeOrClose policy. Its exact words are kept in either case.
+// Started's words aren't: they describe the capture, not how it went.
 func (d *SessionDriver) Report(t SessionToken, event Event, words string) error {
 	d.mu.Lock()
 	if err := d.failed(); err != nil {
@@ -282,6 +288,11 @@ func (d *SessionDriver) Report(t SessionToken, event Event, words string) error 
 		if ok && d.disk != nil {
 			d.disk.started()
 		}
+		// The edge says what it started, such as "1920 by 1080, with the
+		// microphone". That isn't how the recording went, so the end words
+		// don't keep it. A replacement's start is told by its gap, "Capture
+		// restarted with a gap of …".
+		words = ""
 	case Finished, Failed:
 		terminal = true
 		if c.Mode == session.StartMode {

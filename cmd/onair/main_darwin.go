@@ -172,6 +172,8 @@ func (b bridge) Event(code int, message string) {
 		b.app.Event(recorder.MicrophoneQuiet, message)
 	case mac.MicrophoneHeard:
 		b.app.Event(recorder.MicrophoneHeard, message)
+	case mac.PersonStopped:
+		b.app.Event(recorder.PersonStopped, message)
 	}
 }
 

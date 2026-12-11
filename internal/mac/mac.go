@@ -83,6 +83,9 @@ const (
 	// MicrophoneHeard says its sound came after that.
 	MicrophoneQuiet = int(C.ONAIR_MICROPHONE_QUIET)
 	MicrophoneHeard = int(C.ONAIR_MICROPHONE_HEARD)
+	// PersonStopped says the person stopped sharing from macOS's own
+	// controls. Capture's end follows.
+	PersonStopped = int(C.ONAIR_PERSON_STOPPED)
 )
 
 // What Menu reports.

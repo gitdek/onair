@@ -31,6 +31,7 @@ enum {
     ONAIR_MICROPHONE_REFUSED = 9, // it may not
     ONAIR_MICROPHONE_QUIET = 10,  // none of the microphone's sound came in quietSeconds; the message says what came instead
     ONAIR_MICROPHONE_HEARD = 11,  // its sound came after ONAIR_MICROPHONE_QUIET
+    ONAIR_PERSON_STOPPED = 12,    // the person stopped sharing from macOS's own controls; capture's end follows
 };
 
 // What onairMenu reports.

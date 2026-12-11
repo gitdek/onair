@@ -120,6 +120,10 @@ const (
 	// MicrophoneHeard says the microphone's sound came after
 	// MicrophoneQuiet.
 	MicrophoneHeard
+	// PersonStopped says the person stopped capture from macOS's own
+	// controls, outside On Air's menu. Capture's end follows, and the
+	// recording ends there, as after Stop.
+	PersonStopped
 )
 
 type state int
@@ -178,6 +182,10 @@ type App struct {
 	freeSpace  func(string) (int64, error)
 	token      SessionToken
 	stopAsked  bool
+	// restarting says capture ended by itself and a replacement is under
+	// way in the same recording, which the menu goes on showing as
+	// recording, with Stop.
+	restarting bool
 	notices    map[int]string
 	noticeIDs  []int
 
@@ -401,9 +409,16 @@ func (a *App) keep() error {
 	return settings.Save(a.settings, kept{picked: a.picked, Folder: a.folder, Live: a.live, Judge: a.judge})
 }
 
-// show tells the edge what to say. The lock is held.
+// show tells the edge what to say. The lock is held. A restart is part of
+// the recording, so the menu shows it as recording, and its clock keeps
+// counting from the recording's start. A driver halted on a fault will never
+// start the replacement, so then it doesn't.
 func (a *App) show() {
-	a.edge.Show(a.state == recording || a.state == stopping, a.last, join(a.note, a.handed))
+	if a.state == idle || a.state == recording || a.state == stopping || a.sessions != nil && a.sessions.failed() != nil {
+		a.restarting = false
+	}
+	restarting := a.restarting && (a.state == starting || a.state == asking)
+	a.edge.Show(a.state == recording || a.state == stopping || restarting, a.last, join(a.note, a.handed))
 	a.edge.Choices(a.choices())
 }
 

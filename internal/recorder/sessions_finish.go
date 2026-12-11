@@ -449,8 +449,15 @@ func (d *SessionDriver) words(h *sessionPieces, s spool.PiecesSnapshot, cause in
 		howMuch = count(kept, float64(duration)/1000/float64(kept))
 	}
 	reason = strings.ReplaceAll(reason, "Recovered a recording that was cut short.", "Recovered a recording that was cut short: "+howMuch+".")
-	if strings.HasPrefix(reason, "Recording stopped by itself:") {
-		reason = join(reason, "What was recorded is saved: "+howMuch+".")
+	// A recording that ended without On Air's Stop says what it kept: one
+	// whose capture stopped by itself, restarted or not, and one stopped
+	// from macOS. Other words can come first, such as a fallback's, or in
+	// records saved by earlier versions, the edge's Started words.
+	for _, opening := range []string{"Recording stopped by itself:", "Capture stopped by itself:", "Recording stopped: sharing was stopped from macOS."} {
+		if strings.Contains(reason, opening) {
+			reason = join(reason, "What was recorded is saved: "+howMuch+".")
+			break
+		}
 	}
 	var origin struct {
 		Folder string `json:"folder"`
