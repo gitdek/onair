@@ -47,7 +47,7 @@ func (d *SessionDriver) work() {
 			continue
 		}
 		id := 0
-		for i, r := range d.core.Records {
+		for i, r := range d.core.Records[:d.kept.NextID-1] {
 			if r.Phase == session.EndedPhase && d.core.RequestEndNotice(i+1) {
 				id = i + 1
 				break
@@ -80,7 +80,7 @@ func (d *SessionDriver) work() {
 			delete(d.kept.CaptureIntents, id)
 			continue
 		}
-		if d.core.RequestFinish() {
+		if (d.core.Control.Count == 0 || d.core.Queue[0] != d.draining.ID) && d.core.RequestFinish() {
 			id = d.core.Control.Finishing
 			h := d.handles[d.kept.Directories[id]]
 			cause, reason, context := d.core.Records[id-1].Cause, d.kept.Reasons[id], d.kept.Contexts[id]
@@ -143,7 +143,7 @@ func (d *SessionDriver) work() {
 }
 
 func (d *SessionDriver) drained() bool {
-	for _, r := range d.core.Records {
+	for _, r := range d.core.Records[:d.kept.NextID-1] {
 		if r.Phase != session.Absent {
 			return false
 		}
@@ -201,7 +201,7 @@ func sessionWords(id int, dir string, s spool.PiecesSnapshot, cause int, reason 
 		case session.StopCause:
 			closure = "capture was stopped."
 		case session.RetryLimitCause:
-			closure = "capture ended unexpectedly; this driver does not restart it."
+			closure = "capture ended unexpectedly after 3 restarts."
 		}
 		n.Text = join("Nothing was recorded: "+closure, detail)
 		return n, nil
@@ -249,7 +249,7 @@ func sessionWords(id int, dir string, s spool.PiecesSnapshot, cause int, reason 
 		}
 		n.Text = fmt.Sprintf("The recording is kept in %s.", dir)
 	}
-	n.Text = join(n.Text, detail, join(gaps...))
+	n.Text = join(n.Text, detail, captureGaps(s), join(gaps...))
 	return n, nil
 }
 
@@ -484,6 +484,21 @@ func (d *SessionDriver) words(h *sessionPieces, s spool.PiecesSnapshot, cause in
 		}
 		end = fmt.Sprintf("The recording is safe in pieces in %s, but joining it failed: %s", h.dir, detail)
 	}
-	n.Text = join(reason, context, join(gaps...), end)
+	n.Text = join(reason, context, captureGaps(s), join(gaps...), end)
 	return n, nil
+}
+
+// Interruptions come from durable capture timing, separately from omitted
+// pieces. Empty attempts never reset the last published closure's anchor.
+func captureGaps(s spool.PiecesSnapshot) string {
+	var words []string
+	for i, c := range s.Captures {
+		if c.LastPiece < c.FirstPiece && (i != len(s.Captures)-1 || s.Core.Meta.Capture != "active") {
+			continue
+		}
+		if c.TimingKnown && !c.InterruptionStart.IsZero() {
+			words = append(words, fmt.Sprintf("Capture restarted with a gap of %s.", c.InterruptionDuration))
+		}
+	}
+	return join(words...)
 }

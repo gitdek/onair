@@ -40,6 +40,10 @@ func (a *App) UseSessions(opts SessionOptions) (*SessionDriver, error) {
 			a.mu.Lock()
 			a.token, a.asked = t, c
 			a.state, a.note = asking, askingNote
+			if t.Attempt > 1 {
+				a.unheard = ""
+				a.note = join("Restarting…", askingNote)
+			}
 			ask := a.preflight.ID == 0
 			if ask {
 				a.preflight = t
@@ -103,9 +107,16 @@ func (a *App) sessionMenu(action Action) {
 			return
 		}
 		target, f := a.target()
+		if !target.Window && target.Display == "" {
+			a.note = "On Air couldn't start: no main display is available."
+			a.show()
+			a.mu.Unlock()
+			return
+		}
 		a.asked = a.config
 		a.asked.Target, a.asked.LeaveOutOwnWindows = target, a.live
 		a.mic, a.unheard, a.stopped = "", "", ""
+		a.gaps = ""
 		a.fallback, a.stopAsked = f, false
 		a.notices, a.noticeIDs, a.handed = nil, nil, ""
 		a.state, a.note = starting, "Starting…"
@@ -150,6 +161,9 @@ func (a *App) sessionCapture(t SessionToken, mode int, c Config) {
 	a.token = t
 	if mode == session.StartMode {
 		a.asked, a.state = c, starting
+		if t.Attempt > 1 {
+			a.note = "Restarting…"
+		}
 	} else {
 		a.stopAsked, a.state = true, stopping
 		a.note = "Finishing…"
@@ -205,7 +219,7 @@ func (a *App) Event(event Event, message string) {
 	}
 	if event == WindowClosed {
 		a.window = ""
-		if d == nil || a.state != recording || !a.asked.Target.Window {
+		if d == nil || t.ID == 0 || a.state == idle || !a.asked.Target.Window {
 			a.show()
 			a.mu.Unlock()
 			return
@@ -282,6 +296,9 @@ func (a *App) Event(event Event, message string) {
 			}
 			return
 		}
+		if event == TargetGone && message == "" {
+			message = "the established capture target is unavailable."
+		}
 		event = Failed
 	}
 	context := a.sessionContext()
@@ -299,7 +316,13 @@ func (a *App) Event(event Event, message string) {
 		} else if event == Failed && message != "" {
 			message = "Recording stopped by itself: " + message
 		}
-		a.state, a.token, a.note = idle, SessionToken{}, "Finishing…"
+		// Keep selection locked while the driver drains the old capture and
+		// decides its replacement. Only permanent core closure releases it.
+		a.note = "Restarting…"
+		if a.stopAsked || a.state == starting {
+			a.note = "Finishing…"
+		}
+		a.state = starting
 	default:
 		a.mu.Unlock()
 		return
@@ -339,6 +362,17 @@ func (a *App) sessionNotice(n SessionNotice) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	switch n.Kind {
+	case "capture-ended":
+		if a.token.ID == n.ID && a.state != idle {
+			a.state, a.token, a.note = idle, SessionToken{}, "Finishing…"
+		}
+	case "gap":
+		if a.token.ID == n.ID {
+			a.gaps = n.Text
+			if a.state == recording {
+				a.note = a.recordingNote()
+			}
+		}
 	case "end", "hand-over", "retry":
 		if a.notices == nil {
 			a.notices = make(map[int]string)

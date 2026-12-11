@@ -153,6 +153,7 @@ func (p *rig29) open(microphone bool, read func(string) (int64, error), opts Ses
 	p.mu.Lock()
 	p.notices = nil
 	p.mu.Unlock()
+	p.app.Displays([]Display{builtIn, wide})
 	observe := opts.Display
 	opts.Display = func(n SessionNotice) error {
 		p.mu.Lock()
@@ -326,6 +327,7 @@ func TestDisk29LazyReaderAndCancelledPreflight(t *testing.T) {
 		at = at.Add(time.Second)
 		return at
 	})
+	a.Displays([]Display{builtIn, wide})
 	set, ok := any(a).(interface {
 		SetFreeSpaceReader(func(string) (int64, error)) error
 	})

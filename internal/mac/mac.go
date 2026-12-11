@@ -289,6 +289,13 @@ func flag(b bool) C.int {
 // Stop ends capture: Finished follows the last segment.
 func Stop() { C.onair_stop() }
 
+func testWriterNew() unsafe.Pointer          { return C.onair_test_writer_new() }
+func testWriterPiece(p unsafe.Pointer)       { C.onair_test_writer_piece(p) }
+func testWriterFinish(p unsafe.Pointer)      { C.onair_test_writer_finish(p) }
+func testNativeRelease(p unsafe.Pointer)     { C.onair_test_release(p) }
+func testCaptureNew(code int) unsafe.Pointer { return C.onair_test_capture_new(C.int(code)) }
+func testCaptureLate(p unsafe.Pointer) bool  { return C.onair_test_capture_late(p) != 0 }
+
 // AskMicrophone asks whether On Air may use the microphone, and returns at
 // once: MicrophoneAllowed or MicrophoneRefused follows, once there is an
 // answer. When macOS hasn't asked the person yet, it asks them now.
@@ -424,6 +431,7 @@ type Choice struct {
 // folder recordings go to, says whether Live Context is on, and names the
 // model asked about the call, if any.
 func Choices(open bool, displays []Choice, area, window, folder string, live bool, judge string) {
+	C.onair_capture_selection(flag(open))
 	n := len(displays)
 	list := (*C.onair_choice)(C.malloc(C.size_t(max(n, 1)) * C.size_t(unsafe.Sizeof(C.onair_choice{}))))
 	defer C.free(unsafe.Pointer(list))

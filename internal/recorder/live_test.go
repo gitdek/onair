@@ -63,7 +63,7 @@ func TestLiveContextLeavesOnAirsWindowsOutOfTheRecording(t *testing.T) {
 	}
 	f.stopped()
 	f.started()
-	if c := f.edge.lastAsked(); !c.LeaveOutOwnWindows || !c.Microphone || c.Target != (Target{}) {
+	if c := f.edge.lastAsked(); !c.LeaveOutOwnWindows || !c.Microphone || c.Target != (Target{Display: "A"}) {
 		t.Fatalf("with Live Context on, capture was asked for %+v", c)
 	}
 	f.stopped()

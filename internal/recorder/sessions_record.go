@@ -37,7 +37,7 @@ func (d *SessionDriver) readSession() error {
 		return err
 	}
 	if !exists {
-		d.kept = sessionRecord{Version: 2, Capacity: sessionCapacity, NextID: 1}
+		d.kept = sessionRecord{Version: 2, Capacity: sessionCapacity, RetryLimit: sessionRetries, NextID: 1}
 		return nil
 	}
 	// Only an absent file starts fresh. Every nonoptional field is written
@@ -71,7 +71,7 @@ func (d *SessionDriver) readSession() error {
 func (d *SessionDriver) validateSession() error {
 	k := &d.kept
 	bad := errors.New("invalid session identity, records or FIFO")
-	if (k.Version != 1 && k.Version != 2) || k.Capacity != sessionCapacity || k.RetryLimit != 0 || k.NextID < 1 || k.NextID > sessionCapacity+1 || k.Launch == ^uint64(0) || len(k.Queue) > sessionCapacity {
+	if (k.Version != 1 && k.Version != 2) || k.Capacity != sessionCapacity || (k.RetryLimit != 0 && k.RetryLimit != sessionRetries) || k.NextID < 1 || k.NextID > sessionCapacity+1 || k.Launch == ^uint64(0) || len(k.Queue) > sessionCapacity {
 		return bad
 	}
 	queued := make(map[int]bool)
@@ -84,7 +84,7 @@ func (d *SessionDriver) validateSession() error {
 	running := 0
 	dirs := make(map[string]bool)
 	for id, r := range k.Records {
-		if id < 1 || id > sessionCapacity || id >= k.NextID || r.Retries != 0 {
+		if id < 1 || id > sessionCapacity || id >= k.NextID || r.Retries < 0 || r.Retries > k.RetryLimit || k.Version == 1 && r.Retries != 0 {
 			return bad
 		}
 		switch r.Phase {
@@ -94,12 +94,12 @@ func (d *SessionDriver) validateSession() error {
 				return bad
 			}
 		case session.QueuedPhase:
-			if !queued[id] || !sessionCause(r.Cause) || r.Stopped || r.Result != (session.Result{}) {
+			if !queued[id] || !sessionCause(r.Cause) || r.Stopped || r.Retries != 0 || r.Result != (session.Result{}) {
 				return bad
 			}
 		case session.EndedPhase:
 			n, ok := k.Ends[id]
-			if !ok || !session.ValidResult(r.Result) || r.Cause != 0 || r.Stopped || n.ID != id || n.Kind != "end" || n.Result != r.Result || n.Text == "" || n.Path == "" {
+			if !ok || !session.ValidResult(r.Result) || r.Cause != 0 || r.Stopped || r.Retries != 0 || n.ID != id || n.Kind != "end" || n.Result != r.Result || n.Text == "" || n.Path == "" {
 				return bad
 			}
 			for number, gap := range n.Gaps {
@@ -130,14 +130,18 @@ func (d *SessionDriver) validateSession() error {
 			return bad
 		}
 		for id, intent := range k.CaptureIntents {
-			if k.Records[id].Phase == session.Absent || intent.Token.ID != id || intent.Token.Attempt != 1 || intent.Token.Launch > k.Launch || intent.Selection != k.Selections[id] {
+			r := k.Records[id]
+			if r.Phase == session.Absent || intent.Token.ID != id || intent.Token.Attempt < 1 || intent.Token.Attempt > k.RetryLimit+1 || intent.Token.Launch > k.Launch || intent.Selection != k.Selections[id] {
+				return bad
+			}
+			if session.IsRunning(r) && intent.Token.Attempt != r.Retries+1 {
 				return bad
 			}
 			if intent.TargetKnown {
 				if intent.Token.Launch == 0 || intent.RequestedAt.IsZero() {
 					return bad
 				}
-			} else if !intent.RequestedAt.IsZero() || intent.Token.Launch != 0 {
+			} else if !intent.RequestedAt.IsZero() || intent.Token.Launch != 0 || intent.Token.Attempt != 1 {
 				return bad
 			}
 		}
@@ -235,7 +239,9 @@ func (d *SessionDriver) save() (err error) {
 	}
 	k := d.kept
 	k.Records = make(map[int]session.Record)
-	for i, r := range d.core.Records {
+	// Identities at or beyond NextID have never been accepted. Keep the
+	// record sparse without visiting the rest of the fixed core capacity.
+	for i, r := range d.core.Records[:d.kept.NextID-1] {
 		if r.Phase != session.Absent {
 			k.Records[i+1] = r
 		}

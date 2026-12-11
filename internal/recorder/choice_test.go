@@ -86,7 +86,7 @@ func TestUntilAPersonPicksTheMainDisplayIsRecorded(t *testing.T) {
 	if on := picked_(c); len(on) != 1 || on[0] != "A" || c.Area != "" || c.Window != "" {
 		t.Fatalf("the menu marks %v, %+v", on, c)
 	}
-	if got := f.started(); got != (Target{}) {
+	if got := f.started(); got != (Target{Display: "A"}) {
 		t.Fatalf("Start recorded %+v", got)
 	}
 	if c := f.edge.latestChoices(); c.Open {
@@ -136,7 +136,7 @@ func TestAPickedDisplayThatIsntConnectedGivesWayToTheMainOne(t *testing.T) {
 	if on := picked_(f.edge.latestChoices()); len(on) != 1 || on[0] != "A" {
 		t.Fatalf("with the picked display gone the menu marks %v", on)
 	}
-	if got := f.started(); got != (Target{}) {
+	if got := f.started(); got != (Target{Display: "A"}) {
 		t.Fatalf("Start recorded %+v", got)
 	}
 	if s := f.edge.latest(); !s.recording || s.note != "The picked display isn't connected, so On Air is recording the main display." {
@@ -219,7 +219,7 @@ func TestAnAreaTooSmallOrOffItsDisplayIsRefused(t *testing.T) {
 	if s := f.edge.latest(); !strings.Contains(s.note, "isn't connected") || f.app.picked.Area != nil {
 		t.Fatalf("an area on no display: %+v, %+v", s, f.app.picked)
 	}
-	if got := f.started(); got != (Target{}) {
+	if got := f.started(); got != (Target{Display: "A"}) {
 		t.Fatalf("Start recorded %+v", got)
 	}
 }
@@ -369,7 +369,7 @@ func TestWhatTheEdgeCantFindGivesWay(t *testing.T) {
 		{PieceSeconds: 4, Microphone: true, Target: Target{Window: true}},
 		{PieceSeconds: 4, Target: Target{Window: true}},
 		{PieceSeconds: 4, Target: Target{Display: "B"}},
-		{PieceSeconds: 4, Target: Target{}},
+		{PieceSeconds: 4, Target: Target{Display: "A"}},
 	}
 	if len(asked) != len(want) {
 		t.Fatalf("starts: %+v", asked)
@@ -434,7 +434,7 @@ func TestSettingsThatCantBeKeptDontStopARecording(t *testing.T) {
 	if s := f.edge.latest(); !strings.Contains(s.note, "couldn't read what to record") {
 		t.Fatalf("unreadable settings show %+v", s)
 	}
-	if got := f.started(); got != (Target{}) {
+	if got := f.started(); got != (Target{Display: "A"}) {
 		t.Fatalf("Start recorded %+v", got)
 	}
 	f.stopped()

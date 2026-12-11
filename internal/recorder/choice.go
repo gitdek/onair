@@ -193,12 +193,12 @@ func (a *App) target() (Target, fallback) {
 // displayTarget is the display Start records when no window is picked.
 func (a *App) displayTarget() (Target, fallback) {
 	if a.picked.Display == "" {
-		return Target{}, asPicked
+		return a.mainTarget(), asPicked
 	}
 	d, ok := a.display(a.picked.Display)
 	switch {
 	case !ok:
-		return Target{}, displayGone
+		return a.mainTarget(), displayGone
 	case a.picked.Area == nil:
 		return Target{Display: d.ID}, asPicked
 	case !fits(*a.picked.Area, d):
@@ -207,13 +207,22 @@ func (a *App) displayTarget() (Target, fallback) {
 	return Target{Display: d.ID, Area: *a.picked.Area}, asPicked
 }
 
+func (a *App) mainTarget() Target {
+	for _, d := range a.displays {
+		if d.Main {
+			return Target{Display: d.ID}
+		}
+	}
+	return Target{}
+}
+
 // withoutTarget starts capture again on what is left when the edge can't
 // find what it was asked for: the whole display, for a window that is gone
 // or an area off its display, and the main display for a display that
 // isn't connected. A remembered choice never keeps a recording from
 // starting. The lock is held.
 func (a *App) withoutTarget() bool {
-	if a.state != starting || a.quitting {
+	if a.state != starting || a.quitting || a.token.Attempt > 1 {
 		return false
 	}
 	c := a.asked
@@ -224,8 +233,8 @@ func (a *App) withoutTarget() bool {
 		c.Target, a.fallback = Target{Display: t.Display}, windowGone
 	case c.Target.Area != (Area{}):
 		c.Target, a.fallback = Target{Display: c.Target.Display}, areaOff
-	case c.Target.Display != "":
-		c.Target, a.fallback = Target{}, displayGone
+	case c.Target.Display != "" && c.Target != a.mainTarget() && a.mainTarget().Display != "":
+		c.Target, a.fallback = a.mainTarget(), displayGone
 	default:
 		return false
 	}

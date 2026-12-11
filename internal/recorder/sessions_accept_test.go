@@ -78,7 +78,7 @@ import (
 // MenuSaid be persisted. A failed display halts dispatch until a fresh open.
 // Pending end Result/Text/Path/Gaps must be replayed verbatim, not re-rendered.
 //
-// session.json version 2 is compact JSON with capacity:65536, retryLimit:0,
+// session.json version 2 is compact JSON with capacity:65536, retryLimit:3,
 // nextID, records (map of nonabsent ID -> session.Record), queue (active FIFO),
 // directories, selections, reasons, ends, and any further necessary caller data.
 // Acknowledgement removes unneeded per-session metadata but keeps nextID; a
@@ -867,11 +867,19 @@ func TestSessionsClosureCausesAndAutomaticStops(t *testing.T) {
 			case "unexpected":
 				why = session.RetryLimitCause
 				must45(t, p.d.Report(token, Finished, "capture vanished"))
+				for attempt := 2; attempt <= 4; attempt++ {
+					cs := p.calls()
+					token = cs[len(cs)-1].Token
+					if token.Attempt != attempt {
+						t.Fatal("restart did not consume its core attempt")
+					}
+					must45(t, p.d.Report(token, Started, ""))
+					must45(t, p.d.Report(token, Finished, "capture vanished"))
+				}
 			case "failed":
 				why = 1
 				must45(t, p.d.Report(token, Failed, "encoder refused — exact reason"))
 			case "launch":
-				why = session.RetryLimitCause
 				p.open()
 			}
 			p.wait()
@@ -895,8 +903,12 @@ func TestSessionsClosureCausesAndAutomaticStops(t *testing.T) {
 					starts++
 				}
 			}
-			if starts != 1 || len(archive45(t, p.folder)) != 0 {
-				t.Fatal("empty recording restarted or was handed over")
+			wantStarts := 1
+			if how == "unexpected" {
+				wantStarts = 4
+			}
+			if starts != wantStarts || len(archive45(t, p.folder)) != 0 {
+				t.Fatal("empty recording exceeded its restart policy or was handed over")
 			}
 			if next, err := p.d.Start(Config{}); err != nil || next != id+1 {
 				t.Fatalf("Start after %s closure: %d %v", how, next, err)
@@ -1115,7 +1127,7 @@ func TestSessionsIdentityAndCompactPersistence(t *testing.T) {
 			t.Fatalf("ID %d, want %d", id, want)
 		}
 		s := p.d.Snapshot()
-		if len(s.Core.Records) != 65536 || len(s.Core.Queue) != 65536 || s.Core.Control.RetryLimit != 0 || s.NextID != id+1 {
+		if len(s.Core.Records) != 65536 || len(s.Core.Queue) != 65536 || s.Core.Control.RetryLimit != 3 || s.NextID != id+1 {
 			t.Fatal("incorrect session parameters/identity")
 		}
 		s.Core.Records[id-1] = session.Record{}
@@ -1125,7 +1137,7 @@ func TestSessionsIdentityAndCompactPersistence(t *testing.T) {
 		}
 		b := read45(t, filepath.Join(p.root, "session.json"))
 		k := saved45(t, p.root)
-		if len(b) > 16384 || k.Version != 2 || k.Capacity != 65536 || k.RetryLimit != 0 || len(k.Records) != 1 || len(k.Queue) != 0 || k.NextID != id+1 {
+		if len(b) > 16384 || k.Version != 2 || k.Capacity != 65536 || k.RetryLimit != 3 || len(k.Records) != 1 || len(k.Queue) != 0 || k.NextID != id+1 {
 			t.Fatalf("not compact persisted state: %d bytes, %+v", len(b), k)
 		}
 		must45(t, p.d.Report(token, Failed, "cannot start"))
@@ -1771,6 +1783,12 @@ func TestSessionsCaptureFailsWhileRecording(t *testing.T) {
 	p.open()
 	id, token, _ := p.live(1)
 	must45(t, p.d.Report(token, Failed, "the display went away"))
+	p.wait()
+	cs := p.calls()
+	if len(cs) != 2 || cs[1].Token.Attempt != 2 || cs[1].Token.ID != id {
+		t.Fatal("live capture failure did not restart the same session")
+	}
+	must45(t, p.d.Report(cs[1].Token, Failed, "replacement startup failed"))
 	p.wait()
 	if n := p.endNotice(id); n.Result.Outcome != session.Handed || !strings.Contains(n.Text, "the display went away") {
 		t.Fatalf("live capture failure did not finish with its reason: %+v", n)
