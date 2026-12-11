@@ -268,6 +268,7 @@ func (d *SessionDriver) stop(id int, reason string, quit bool, owner SessionToke
 // Report uses CaptureFailed only for startup. Failed while live or stopping is
 // a dead capture, just like Finished, and goes through CaptureEnded and the
 // configured ResumeOrClose policy. Its exact words are kept in either case.
+// Started's words aren't: they describe the capture, not how it went.
 func (d *SessionDriver) Report(t SessionToken, event Event, words string) error {
 	d.mu.Lock()
 	if err := d.failed(); err != nil {
@@ -287,9 +288,11 @@ func (d *SessionDriver) Report(t SessionToken, event Event, words string) error 
 		if ok && d.disk != nil {
 			d.disk.started()
 		}
-		if ok && t.Attempt > 1 {
-			words = join(words, "Capture restarted.")
-		}
+		// The edge says what it started, such as "1920 by 1080, with the
+		// microphone". That isn't how the recording went, so the end words
+		// don't keep it. A replacement's start is told by its gap, "Capture
+		// restarted with a gap of …".
+		words = ""
 	case Finished, Failed:
 		terminal = true
 		if c.Mode == session.StartMode {

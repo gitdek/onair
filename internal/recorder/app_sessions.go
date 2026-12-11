@@ -82,6 +82,7 @@ func (a *App) UseSessions(opts SessionOptions) (*SessionDriver, error) {
 
 func (a *App) sessionMenu(action Action) {
 	d, err := a.UseSessions(SessionOptions{})
+	defer a.halted(d)
 	if err != nil || d.failed() != nil {
 		return
 	}
@@ -196,6 +197,7 @@ func (a *App) Segment(opening bool, data []byte) {
 func (a *App) Event(event Event, message string) {
 	a.mu.Lock()
 	d, t := a.sessions, a.token
+	defer a.halted(d)
 	if event == MicrophoneAllowed || event == MicrophoneRefused {
 		owner := a.preflight
 		a.preflight = SessionToken{}
@@ -365,6 +367,20 @@ func (a *App) Event(event Event, message string) {
 	if d.configure(t, c, context, false) == nil {
 		_ = d.Report(t, event, message)
 	}
+}
+
+// halted shows again, once the driver has stopped on a fault, a restart
+// it was preparing: the replacement will never start, so it isn't shown as
+// recording. The lock isn't held.
+func (a *App) halted(d *SessionDriver) {
+	if d == nil || d.failed() == nil {
+		return
+	}
+	a.mu.Lock()
+	if a.restarting {
+		a.show()
+	}
+	a.mu.Unlock()
 }
 
 func (a *App) withoutMicrophone(why string) bool {

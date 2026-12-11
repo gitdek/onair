@@ -411,9 +411,10 @@ func (a *App) keep() error {
 
 // show tells the edge what to say. The lock is held. A restart is part of
 // the recording, so the menu shows it as recording, and its clock keeps
-// counting from the recording's start.
+// counting from the recording's start. A driver halted on a fault will never
+// start the replacement, so then it doesn't.
 func (a *App) show() {
-	if a.state == idle || a.state == recording || a.state == stopping {
+	if a.state == idle || a.state == recording || a.state == stopping || a.sessions != nil && a.sessions.failed() != nil {
 		a.restarting = false
 	}
 	restarting := a.restarting && (a.state == starting || a.state == asking)

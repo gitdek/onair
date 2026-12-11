@@ -451,9 +451,10 @@ func (d *SessionDriver) words(h *sessionPieces, s spool.PiecesSnapshot, cause in
 	reason = strings.ReplaceAll(reason, "Recovered a recording that was cut short.", "Recovered a recording that was cut short: "+howMuch+".")
 	// A recording that ended without On Air's Stop says what it kept: one
 	// whose capture stopped by itself, restarted or not, and one stopped
-	// from macOS. Older saved records still open with the earlier words.
+	// from macOS. Other words can come first, such as a fallback's, or in
+	// records saved by earlier versions, the edge's Started words.
 	for _, opening := range []string{"Recording stopped by itself:", "Capture stopped by itself:", "Recording stopped: sharing was stopped from macOS."} {
-		if strings.HasPrefix(reason, opening) {
+		if strings.Contains(reason, opening) {
 			reason = join(reason, "What was recorded is saved: "+howMuch+".")
 			break
 		}
