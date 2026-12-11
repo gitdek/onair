@@ -261,6 +261,13 @@ func TestARecoveredRecordingIsHandedOver(t *testing.T) {
 	folder := f.picks()
 	f.record(f.app, "one|", "two|")
 	f.app = f.launch()
+	if !f.edge.latest().recording || len(list(t, folder)) != 0 {
+		t.Fatal("recent recording was handed over before its resumed capture ended")
+	}
+	f.app.Event(Started, "")
+	f.app.Menu(Stop)
+	f.app.Event(Finished, "")
+	f.idle(f.app)
 	names := list(t, folder)
 	if len(names) != 1 || names[0] != "2026-11-13 18.30.01 On Air.mp4" {
 		t.Fatalf("On the Record's folder holds %v", names)

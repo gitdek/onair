@@ -164,8 +164,16 @@ func TestApp49EveryBoundaryRecovery(t *testing.T) {
 			pending, hasSavedEnd := k.Ends[1]
 			must45(t, p.open(SessionOptions{}))
 			p.wait()
-			if starts, stops, _, _ := p.edge.counts(); starts != 0 || stops != 0 {
-				t.Fatalf("%s cut %d restarted dead capture", scenario, nth)
+			if starts, stops, _, _ := p.edge.counts(); starts > 1 || stops != 0 {
+				t.Fatalf("%s cut %d repeated capture effects", scenario, nth)
+			} else if starts == 1 {
+				s := p.d.Snapshot()
+				tok := s.CaptureIntents[1].Token
+				if k.Records[1].Stopped || tok.Attempt != k.CaptureIntents[1].Token.Attempt+1 || s.Directories[1] != dir {
+					t.Fatal("recovery lost its saved Stop, attempt or directory")
+				}
+				p.app.Event(Started, "")
+				p.end()
 			}
 			ends := p.notes("end")
 			if wantEnd && len(ends) != 1 || !wantEnd && len(ends) != 0 {

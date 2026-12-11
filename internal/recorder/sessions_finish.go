@@ -46,6 +46,28 @@ func (d *SessionDriver) work() {
 			}
 			continue
 		}
+		if d.recovering != 0 {
+			id := d.recovering
+			d.mu.Unlock()
+			err := d.recoverCapture(id)
+			d.mu.Lock()
+			if err != nil {
+				d.fail(err)
+			}
+			continue
+		}
+		if len(d.adopting) != 0 && d.core.Control.Capture.ID == 0 && d.draining.ID == 0 {
+			h := d.adopting[0]
+			if err := d.acceptImport(h); err != nil {
+				d.fail(err)
+				return
+			}
+			if err := d.save(); err != nil {
+				return
+			}
+			d.adopting = d.adopting[1:]
+			continue
+		}
 		id := 0
 		for i, r := range d.core.Records[:d.kept.NextID-1] {
 			if r.Phase == session.EndedPhase && d.core.RequestEndNotice(i+1) {

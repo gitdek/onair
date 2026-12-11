@@ -23,7 +23,6 @@ func (a *App) UseSessions(opts SessionOptions) (*SessionDriver, error) {
 		a.mu.Unlock()
 		return d, err
 	}
-	microphone := a.config.Microphone
 	a.mu.Unlock()
 	observe := opts.Display
 	opts.Display = func(n SessionNotice) error {
@@ -34,26 +33,29 @@ func (a *App) UseSessions(opts SessionOptions) (*SessionDriver, error) {
 		return nil
 	}
 	opts.Capture = a.sessionCapture
-	opts.Preflight = nil
-	if microphone {
-		opts.Preflight = func(t SessionToken, c Config) {
-			a.mu.Lock()
-			a.token, a.asked = t, c
-			a.state, a.note = asking, askingNote
-			if t.Attempt > 1 {
-				a.unheard = ""
-				a.note = join("Restarting…", askingNote)
-				a.restarting = true
-			}
-			ask := a.preflight.ID == 0
-			if ask {
-				a.preflight = t
-			}
-			a.show()
+	opts.Preflight = func(t SessionToken, c Config) {
+		a.mu.Lock()
+		if !c.Microphone {
+			d := a.sessions
 			a.mu.Unlock()
-			if ask {
-				a.edge.AskMicrophone()
-			}
+			_ = d.Ready(t, nil)
+			return
+		}
+		a.token, a.asked = t, c
+		a.state, a.note = asking, askingNote
+		if t.Attempt > 1 {
+			a.unheard = ""
+			a.note = join("Restarting…", askingNote)
+			a.restarting = true
+		}
+		ask := a.preflight.ID == 0
+		if ask {
+			a.preflight = t
+		}
+		a.show()
+		a.mu.Unlock()
+		if ask {
+			a.edge.AskMicrophone()
 		}
 	}
 	opts.Quit = a.edge.Quit
@@ -68,6 +70,13 @@ func (a *App) UseSessions(opts SessionOptions) (*SessionDriver, error) {
 	a.sessions, a.sessionErr = d, err
 	if err != nil {
 		a.note = "On Air couldn't read its own pieces: " + err.Error()
+	} else if d.recovering != 0 {
+		if strings.HasPrefix(a.note, "On Air couldn't read what to record") {
+			a.launchNote = a.note
+		}
+		intent := d.kept.CaptureIntents[d.recovering]
+		a.token, a.asked = intent.Token, intent.Selection
+		a.state, a.note, a.restarting = starting, "Recovering…", true
 	}
 	a.show()
 	a.mu.Unlock()
@@ -415,6 +424,9 @@ func (a *App) sessionNotice(n SessionNotice) {
 		if a.token.ID == n.ID && a.state != idle {
 			a.state, a.token, a.note = idle, SessionToken{}, "Finishing…"
 			a.restarting = false
+			if a.launchNote != "" {
+				a.note, a.launchNote = a.launchNote, ""
+			}
 		}
 	case "gap":
 		if a.token.ID == n.ID {

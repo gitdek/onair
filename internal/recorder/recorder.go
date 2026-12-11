@@ -179,6 +179,7 @@ type App struct {
 	initMu     sync.Mutex
 	sessions   *SessionDriver
 	sessionErr error
+	launchNote string // unreadable settings, kept beside the recovered end
 	freeSpace  func(string) (int64, error)
 	token      SessionToken
 	stopAsked  bool

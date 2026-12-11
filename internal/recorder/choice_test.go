@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 var (
@@ -414,6 +415,8 @@ func TestUnreadableSettingsAreSaidBesideARecovery(t *testing.T) {
 	if err := os.WriteFile(f.settings, []byte("not settings"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// Finish-only recovery still has to say why settings could not be read.
+	f.at = f.at.Add(11 * time.Minute)
 	again := f.newApp()
 	again.Displays([]Display{builtIn})
 	again.Launched()
