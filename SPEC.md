@@ -251,6 +251,6 @@ The reserve proof bounds this recording's own pieces, not other applications' wr
 
 ## The repository
 
-- Its checks, in `.invariant/repository.json`: formatting, vet, build and tests, run in a pinned Go image. It declares `go.sum` as the app's lockfile, which the gate needs before a pull request may require a Go module, and reads from the base branch, never from the pull request.
+- Its checks, in `.invariant/repository.json`: formatting, vet, build and tests, run in a pinned Go image. The factory gives the Go part's tests 30 minutes, since one restart acceptance test replays a recording at every one of its save boundaries, and with each selector run again on its own the default ten ran out on #58. It declares `go.sum` as the app's lockfile, which the gate needs before a pull request may require a Go module, and reads from the base branch, never from the pull request.
 - Its gate, `.github/workflows/gate.yml`, which runs those checks and verifies each modeled project on every pull request.
 - The README's graphics, drawn by `docs/assets/generate.py` in a light and a dark theme.
