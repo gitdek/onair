@@ -194,12 +194,15 @@ enum { kWaiting = 47 };
     }];
 }
 
+// seal stops piece delivery once the writer is done: a late callback sees
+// _sealed and returns, and seal waits out any already delivering. The
+// delegate stays set, because AVAssetWriter refuses a new one once writing
+// has begun ("Cannot call method when status is 2"), and it holds it weakly.
 - (void)seal {
     [_callbacks lock];
     _sealed = YES;
     while (_inFlight) [_callbacks wait];
     [_callbacks unlock];
-    _writer.delegate = nil;
 }
 
 - (NSError *)error {
