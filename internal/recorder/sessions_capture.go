@@ -225,8 +225,13 @@ func (d *SessionDriver) stop(id int, reason string, quit bool, owner SessionToke
 	if c.ID != 0 && (id == 0 || id == c.ID) {
 		if d.preflight || !d.captureSent {
 			// Capture has never been invoked. Startup refusal is the core's
-			// permanent close for this accepted, cancelled request.
-			d.addReason(c.ID, "Preflight was cancelled before capture started.")
+			// permanent close for this accepted, cancelled request. After a
+			// restart, earlier attempts recorded: only the restart stopped.
+			words := "Preflight was cancelled before capture started."
+			if d.core.Records[c.ID-1].Retries > 0 {
+				words = "The recording was stopped while capture was restarting."
+			}
+			d.addReason(c.ID, words)
 			d.core.CaptureFailed(c.ID, c.ID)
 			d.endDisk()
 			d.preflight = false
@@ -281,6 +286,9 @@ func (d *SessionDriver) Report(t SessionToken, event Event, words string) error 
 		_, ok = d.core.CaptureStarted(t.ID)
 		if ok && d.disk != nil {
 			d.disk.started()
+		}
+		if ok && t.Attempt > 1 {
+			words = join(words, "Capture restarted.")
 		}
 	case Finished, Failed:
 		terminal = true

@@ -43,6 +43,7 @@ func (a *App) UseSessions(opts SessionOptions) (*SessionDriver, error) {
 			if t.Attempt > 1 {
 				a.unheard = ""
 				a.note = join("Restarting…", askingNote)
+				a.restarting = true
 			}
 			ask := a.preflight.ID == 0
 			if ask {
@@ -116,6 +117,7 @@ func (a *App) sessionMenu(action Action) {
 		a.asked = a.config
 		a.asked.Target, a.asked.LeaveOutOwnWindows = target, a.live
 		a.mic, a.unheard, a.stopped = "", "", ""
+		a.restarting = false
 		a.gaps = ""
 		a.fallback, a.stopAsked = f, false
 		a.notices, a.noticeIDs, a.handed = nil, nil, ""
@@ -136,6 +138,9 @@ func (a *App) sessionMenu(action Action) {
 		}
 		a.stopAsked = true
 		if a.state == asking {
+			if a.restarting {
+				a.note = "Finishing…"
+			}
 			a.state, a.token = idle, SessionToken{}
 		} else if a.state == recording {
 			a.state = stopping
@@ -163,6 +168,7 @@ func (a *App) sessionCapture(t SessionToken, mode int, c Config) {
 		a.asked, a.state = c, starting
 		if t.Attempt > 1 {
 			a.note = "Restarting…"
+			a.restarting = true
 		}
 	} else {
 		a.stopAsked, a.state = true, stopping
@@ -230,6 +236,23 @@ func (a *App) Event(event Event, message string) {
 		_ = d.Stop(t.ID, "Recording stopped by itself: the window being recorded closed.")
 		return
 	}
+	if event == PersonStopped {
+		// The person stopped sharing from macOS's own controls. That is their
+		// Stop: the recording ends, and capture's end follows.
+		if d == nil || t.ID == 0 || a.state == idle {
+			a.mu.Unlock()
+			return
+		}
+		a.stopAsked = true
+		if a.state == recording {
+			a.state = stopping
+		}
+		a.note = "Finishing…"
+		a.show()
+		a.mu.Unlock()
+		_ = d.Stop(t.ID, "Recording stopped: sharing was stopped from macOS.")
+		return
+	}
 	if d == nil || t.ID == 0 || d.failed() != nil {
 		a.mu.Unlock()
 		return
@@ -241,10 +264,16 @@ func (a *App) Event(event Event, message string) {
 			return
 		}
 		a.state, a.note = starting, "Starting…"
+		if a.restarting {
+			a.note = "Restarting…"
+		}
 		if event == MicrophoneRefused {
 			a.mic = "On Air isn't allowed to use it. Allow On Air in System Settings, Privacy & Security, Microphone, then start a new recording."
 			a.asked.Microphone = false
 			a.note = "Starting without the microphone…"
+			if a.restarting {
+				a.note = "Restarting without the microphone…"
+			}
 		}
 		c, context := a.asked, a.sessionContext()
 		a.show()
@@ -314,14 +343,18 @@ func (a *App) Event(event Event, message string) {
 		if event == Finished && message != "" {
 			message = "Not all of it was written: " + message
 		} else if event == Failed && message != "" {
-			message = "Recording stopped by itself: " + message
+			// Capture stopped, not necessarily the recording: the driver may
+			// restart capture in the same recording.
+			message = "Capture stopped by itself: " + sentence(message)
 		}
 		// Keep selection locked while the driver drains the old capture and
 		// decides its replacement. Only permanent core closure releases it.
-		a.note = "Restarting…"
-		if a.stopAsked || a.state == starting {
-			a.note = "Finishing…"
+		restart := !a.stopAsked && a.state != starting
+		a.note = "Finishing…"
+		if restart {
+			a.note = "Restarting…"
 		}
+		a.restarting = restart
 		a.state = starting
 	default:
 		a.mu.Unlock()
@@ -365,6 +398,7 @@ func (a *App) sessionNotice(n SessionNotice) {
 	case "capture-ended":
 		if a.token.ID == n.ID && a.state != idle {
 			a.state, a.token, a.note = idle, SessionToken{}, "Finishing…"
+			a.restarting = false
 		}
 	case "gap":
 		if a.token.ID == n.ID {

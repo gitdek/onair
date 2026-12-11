@@ -410,11 +410,18 @@ static BOOL OAHasSound(CMSampleBufferRef samples) {
 }
 
 // The stream stopped by itself: the display went away, the permission was
-// taken back, or capture failed.
+// taken back, or capture failed. Or the person stopped sharing from macOS's
+// own controls: that is said first, and capture then ends as it does after
+// Stop. Go decides what follows.
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     dispatch_async(_queue, ^{
         if (self->_ended || self->_stopping || stream != self->_stream) return;
         self->_streamStopped = YES;
+        if ([error.domain isEqualToString:SCStreamErrorDomain] && error.code == SCStreamErrorUserStopped) {
+            report(ONAIR_PERSON_STOPPED, @"");
+            [self end:ONAIR_FINISHED why:nil];
+            return;
+        }
         [self end:[NSString stringWithFormat:@"capture stopped: %@", error.localizedDescription ?: @"no reason given"]];
     });
 }

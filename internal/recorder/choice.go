@@ -323,3 +323,12 @@ func join(notes ...string) string {
 	}
 	return strings.Join(kept, " ")
 }
+
+// sentence ends words with a full stop unless they end one already, so
+// joined notes read as sentences.
+func sentence(words string) string {
+	if words == "" || strings.HasSuffix(words, ".") || strings.HasSuffix(words, "!") || strings.HasSuffix(words, "?") {
+		return words
+	}
+	return words + "."
+}
