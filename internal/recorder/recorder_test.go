@@ -275,7 +275,7 @@ func TestOneRecordingAtATime(t *testing.T) {
 }
 
 // A kill leaves the pieces and no word of how it ended. The next launch
-// joins what is whole, once, and leaves the pieces where they are.
+// resumes what is whole, and Stop joins it once, leaving the pieces in place.
 func TestAKilledRecordingIsRecoveredAtTheNextLaunch(t *testing.T) {
 	f := newFixture(t)
 	f.record(f.app, "one|", "two|")
@@ -288,7 +288,14 @@ func TestAKilledRecordingIsRecoveredAtTheNextLaunch(t *testing.T) {
 	if names := f.files(); len(names) != 0 {
 		t.Fatalf("something was joined before the recording ended: %v", names)
 	}
-	f.launch()
+	f.app = f.launch()
+	if s := f.edge.latest(); !s.recording || len(f.files()) != 0 {
+		t.Fatal("recent recording did not resume before finishing")
+	}
+	f.app.Event(Started, "")
+	f.app.Menu(Stop)
+	f.app.Event(Finished, "")
+	f.idle(f.app)
 	names := f.files()
 	if len(names) != 1 || names[0] != "2026-11-13 18.30.01 On Air.mp4" {
 		t.Fatalf("recovered: %v", names)
@@ -449,6 +456,8 @@ func TestEveryRecoveryIsSaid(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(bad.Dir, ".2026-11-13 18.00.00 On Air (recovered).mp4.part", "blocked"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// This checks both finish notices; the newer capture is too old to resume.
+	f.at = f.at.Add(11 * time.Minute)
 	f.launch()
 	names := f.files()
 	if len(names) != 1 || names[0] != "2026-11-13 18.30.01 On Air.mp4" {

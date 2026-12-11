@@ -187,13 +187,23 @@ func TestRestart58EveryReplacementBoundaryRecovers(t *testing.T) {
 			return nil
 		}))
 		pending := k.Ends[1]
-		// No capture survives process interruption. Opening a fresh App must
-		// save an explicit core closure rather than invoking ResumeOrClose
-		// with the three-restart policy and accidentally resuming on launch.
+		// A recent, unstopped recording may consume another restart at launch.
+		// Finish that capture before asserting the same saved end and delivery.
 		must45(t, p.open(SessionOptions{}))
 		p.wait()
-		if startCount58(p) != 0 || len(movieNames49(t, p.out)) != 1 || p.d.Snapshot().Core.Control.RetryLimit != 3 {
-			t.Fatalf("cut %d restarted at launch or failed to deliver once", nth)
+		if starts := startCount58(p); starts > 1 {
+			t.Fatalf("cut %d dispatched overlapping replacements", nth)
+		} else if starts == 1 {
+			s := p.d.Snapshot()
+			tok := s.CaptureIntents[1].Token
+			if k.Records[1].Stopped || tok.Attempt != k.CaptureIntents[1].Token.Attempt+1 || tok.Launch <= k.Launch || s.Directories[1] != k.Directories[1] {
+				t.Fatal("relaunch forgot a counted attempt, identity or saved Stop")
+			}
+			p.app.Event(Started, "")
+			p.end()
+		}
+		if len(movieNames49(t, p.out)) != 1 || p.d.Snapshot().Core.Control.RetryLimit != 3 {
+			t.Fatalf("cut %d failed to deliver once", nth)
 		}
 		if pending.Kind == "end" {
 			n := p.endNotice(1)
@@ -246,6 +256,8 @@ func TestRestart58SavedAttemptCountsBeforeAndAfterEdge(t *testing.T) {
 		}
 		p.opts.Boundary = nil
 		p.clearNotices()
+		// This independent host reports no displays, so the saved target is
+		// unavailable and this interrupted attempt must finish at launch.
 		p.open()
 		p.wait()
 		if len(p.calls()) != wantCalls || p.endNotice(id).Result.Outcome != session.Handed || len(archive45(t, p.folder)) != 1 {
@@ -275,6 +287,7 @@ func TestRestart58MigratesZeroPolicyAndValidatesRecords(t *testing.T) {
 		json45(t, path, k)
 		original := read45(t, filepath.Join(dir, "piece-000001.mp4"))
 		before := len(p.calls())
+		// Migration with an unavailable target is finish-only, even in v2.
 		p.open()
 		p.wait()
 		if p.d.Snapshot().Core.Control.RetryLimit != 3 || saved45(t, p.root).RetryLimit != 3 {

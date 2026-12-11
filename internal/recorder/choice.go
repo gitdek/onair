@@ -266,6 +266,27 @@ func (a *App) display(id string) (Display, bool) {
 	return Display{}, false
 }
 
+// Recovery needs the concrete saved target. The fallbacks for a future Start
+// cannot choose a different picture for a recording already in progress.
+func (a *App) recoveryTarget(t Target) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if t.Window {
+		return "Recording could not continue: a window cannot be recovered after launch."
+	}
+	if t.Display == "" {
+		return "Recording could not continue: its original display is unknown."
+	}
+	d, ok := a.display(t.Display)
+	if !ok {
+		return "Recording could not continue: its original display is unavailable."
+	}
+	if t.Area != (Area{}) && !fits(t.Area, d) {
+		return "Recording could not continue: its original area no longer fits the display."
+	}
+	return ""
+}
+
 // fits says whether an area lies on a display as it is now, with half a
 // point to spare for rounding.
 func fits(r Area, d Display) bool {

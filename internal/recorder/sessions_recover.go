@@ -46,6 +46,12 @@ func (d *SessionDriver) restore() error {
 	if err := d.readSession(); err != nil {
 		return err
 	}
+	for _, r := range d.kept.Records {
+		if session.IsRunning(r) {
+			d.launchedAt = d.opts.Now().Round(0)
+			break
+		}
+	}
 	if d.kept.Directories == nil {
 		d.kept.Directories = make(map[int]string)
 	}
@@ -201,41 +207,132 @@ func (d *SessionDriver) restore() error {
 			}
 		}
 	}
-	// All envelopes have passed the read-only check. Migrate the old zero
-	// policy, but explicitly stop interrupted sessions before ResumeOrClose.
+	// All envelopes have passed the read-only check. Save the launch before
+	// reconciling pieces; only that reconciliation can establish eligibility.
 	d.kept.RetryLimit = sessionRetries
 	d.core.Control.Online = false
 	d.core.Launch()
 	d.kept.Launch++
+	for i, r := range d.core.Records[:d.kept.NextID-1] {
+		if r.Phase == session.Retry {
+			d.recovering = i + 1
+		}
+	}
 	if err := os.MkdirAll(d.root, 0o700); err != nil {
 		return err
 	}
 	if err := d.save(); err != nil {
 		return err
 	}
-	for i, r := range d.core.Records {
-		if r.Phase == session.Retry {
-			d.core.Stop(i+1, 0)
-			if err := d.save(); err != nil {
-				return err
-			}
-			if !d.core.ResumeOrClose(i + 1) {
-				return errors.New("the session core refused launch closure")
-			}
-			if err := d.save(); err != nil {
-				return err
-			}
-		}
+	// Legacy imports use Start and immediate startup closure too. They wait
+	// for any recovered capture to close rather than overlap its core owner.
+	d.adopting = adopting
+	return nil
+}
+
+// The launch worker calls this only after every handle has been reconciled.
+// Neither a slow reconciliation nor empty attempts move the publication clock.
+func (d *SessionDriver) recoverCapture(id int) error {
+	d.mu.Lock()
+	h := d.handles[d.kept.Directories[id]]
+	intent := d.kept.CaptureIntents[id]
+	d.mu.Unlock()
+	h.mu.Lock()
+	s := h.caller.Snapshot()
+	var err error
+	if s.Core.Meta.Phase == "DiscardPiece" || s.Core.Meta.Phase == "Capture" && s.Core.Meta.Capture == "paused" {
+		err = d.piecesError(h, h.caller.Run(d.opts.Folder()))
+		s = h.caller.Snapshot()
 	}
-	for _, h := range adopting {
-		if err := d.acceptImport(h); err != nil {
+	h.mu.Unlock()
+	if d.failed() != nil {
+		return d.failed()
+	}
+	reason := d.continuationReason(intent, s)
+	if err != nil {
+		reason = join("Recording could not continue:", err.Error())
+	}
+	d.mu.Lock()
+	r := d.core.Records[id-1]
+	if !r.Stopped && r.Retries < sessionRetries && reason != "" {
+		d.addReason(id, reason)
+		d.core.Stop(id, id)
+		if err := d.save(); err != nil {
+			d.mu.Unlock()
 			return err
 		}
 	}
-	if len(adopting) != 0 {
-		return d.save()
+	r = d.core.Records[id-1]
+	if !r.Stopped && r.Retries < sessionRetries {
+		guard := newDiskGuard(d.root, d.opts.FreeSpace)
+		d.disk = guard
+		d.mu.Unlock()
+		decision, ran := guard.recover()
+		d.mu.Lock()
+		if err := d.failed(); err != nil {
+			d.mu.Unlock()
+			return err
+		}
+		if ran && !decision.Allowed && !d.core.Records[id-1].Stopped {
+			d.addReason(id, diskStopReason)
+			d.core.Stop(id, id)
+			if err := d.save(); err != nil {
+				d.mu.Unlock()
+				return err
+			}
+		}
 	}
-	return nil
+	r = d.core.Records[id-1]
+	if !r.Stopped && r.Retries == sessionRetries {
+		d.addReason(id, "Recording could not continue after 3 capture restarts.")
+	}
+	if !d.core.ResumeOrClose(id) {
+		d.mu.Unlock()
+		return d.fail(errors.New("the session core refused launch resumption"))
+	}
+	d.recovering = 0
+	if d.core.Control.Capture.ID == 0 {
+		d.endDisk()
+		err = d.save()
+		d.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		return d.captureClosed(id)
+	}
+	t := d.token(d.core.Control.Capture)
+	intent.Token, intent.RequestedAt = t, d.opts.Now()
+	d.kept.CaptureIntents[id] = intent
+	d.preflight, d.preflightSent = d.opts.Preflight != nil, false
+	d.captureReady, d.captureSent, d.stopSent = false, false, false
+	err = d.save()
+	d.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return d.startReplacement(h, intent)
+}
+
+func (d *SessionDriver) continuationReason(intent CaptureIntent, s spool.PiecesSnapshot) string {
+	if !intent.TargetKnown {
+		return "Recording could not continue: its original target is unknown."
+	}
+	if reason := d.target(intent.Selection.Target); reason != "" {
+		return reason
+	}
+	m := s.Core.Meta
+	if m.Phase != "Capture" || m.Capture != "paused" || m.CaptureFault || s.StopReason != "" || s.Stopped || m.NextNumber > len(s.Core.Pieces) {
+		return join("Recording could not continue: its pieces cannot accept more capture.", s.StopReason, s.Detail)
+	}
+	n := len(s.Closures)
+	if n == 0 || m.NextNumber != n+1 || !s.Core.Pieces[n-1].Known || s.LastClosedAt.IsZero() || s.Closures[n].EndTimescale == 0 {
+		return "Recording could not continue: no trustworthy last closed piece timing is available."
+	}
+	age := d.launchedAt.Sub(s.LastClosedAt)
+	if age < 0 || age > 10*time.Minute {
+		return "Recording could not continue: its last closed piece is outside the ten-minute recovery window."
+	}
+	return ""
 }
 
 func validSessionJoinedName(name string) bool {

@@ -203,6 +203,8 @@ func openSessions45(t *testing.T, root string, opts options45) (*driver45, error
 		opts.FreeSpace = ampleSpace
 	}
 	host := New(nil, Config{}, root, "", "", nil)
+	// This finish-only host reports no available displays. Its interrupted
+	// recordings cannot continue; relaunch tests supply the original displays.
 	method := reflect.ValueOf(host).MethodByName("OpenSessions")
 	if !method.IsValid() {
 		t.Fatal("App.OpenSessions is missing: the session core has no durable orchestration driver")

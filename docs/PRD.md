@@ -2,7 +2,7 @@
 
 On Air sits in the menu bar during a meeting and does two things. It gets the meeting on tape in a way that can't be lost, and hands the tape to On the Record, a meeting archive. And while the meeting happens, it follows the conversation, decides fast what matters, and shows what On the Record already holds about it.
 
-The decisions below were settled on 13 November 2026. Decision 1 and rule 9 were changed on 14 November. Only milestone one is specified in full.
+The decisions below were settled on 13 November 2026. Decision 1 and rule 9 were changed on 14 November. Decision 3's relaunch policy and hand checks were clarified for #65 on 10 December 2026. Only milestone one is specified in full.
 
 ## The whole idea
 
@@ -58,7 +58,7 @@ macOS's own screen recorder writes a recording's index only when it stops, so a 
 | :-- | :-- | :-- |
 | 1 | What it records | The display, the area of a display or the single window a person picks from the menu, and the whole main display until they pick. A display or an area is remembered; a window lasts until it closes or On Air quits. |
 | 2 | Sound | The call's sound and the microphone, mixed into one track, which is what On the Record's transcription and speaker naming read today. |
-| 3 | If On Air dies mid-meeting | It saves what it has and starts recording again at once, with a notice and the gap marked. |
+| 3 | If On Air dies mid-meeting | At launch it automatically continues an unstopped recording in the same directory when its trustworthy last closed piece is zero through ten minutes old, inclusive, its saved display or area is still available, its pieces can continue and fewer than three total restarts have been consumed. It says so and marks the measured gap. Otherwise it finishes what it has with an explanation. |
 | 4 | A recording that runs long | It asks at 2 hours and stops at 4, unless told to keep going. |
 | 5 | Where finished recordings go | Straight into On the Record's folder, picked once in On Air's settings. |
 | 6 | Picture | Up to 1080p at 15 frames a second, in H.264: name tiles stay readable, any browser plays it, and an hour is under 1 GB. |
@@ -74,7 +74,7 @@ macOS's own screen recorder writes a recording's index only when it stops, so a 
 - **In the menu bar.** A dot at the top of the screen: grey when idle, red with a running clock while recording. One click gives Start, Stop, what to record, the last recording and any error. A keyboard shortcut starts and stops it too.
 - **While recording.** Picture and sound go to disk in short pieces, a few seconds each, and every finished piece plays on its own. Nothing is held back for the end.
 - **At Stop.** On Air closes the last piece, which takes about a second however long the meeting ran. It then joins the pieces into one file and hands it to On the Record, where the meeting appears on the shelf by itself.
-- **If something dies.** If On Air, its recorder or the Mac stops mid-meeting, the pieces written so far are still there. When On Air comes back it carries on with the same recording, marks the gap and says so.
+- **If something dies.** The closed pieces stay on disk. In-process capture failures and eligible relaunches share three cumulative restarts, including attempts saved before dispatch that never produce media. A relaunch uses the original concrete display or area and configuration; changed settings or a new main display cannot replace it. Windows, stopped or already finishing recordings, missing or future closure times, old records without target evidence, unavailable targets and exhausted or faulty pieces finish permanently with an explanation. Recency uses the launch instant and original publication evidence, never settings, file modification or join time. Closed recordings never revive. The measured gap includes startup and empty intervening attempts, and the final result is one retimed file, with incompatible pieces omitted and their saved durations reported.
 - **If the disk runs low or the meeting runs long.** On Air won't start without room to spare, stops cleanly before the disk fills, and asks before a recording passes two hours.
 - **If the join fails.** The pieces are the recording. They stay in On Air's spool, untouched, and nothing goes to On the Record until a join works, so it only ever gets one file for a recording. The menu says what failed and where the pieces are, and On Air tries the join again at the next launch and when the person asks from the menu. A piece that can't be read is left out of the join and stays in the spool, and the menu says how long the gap is.
 
@@ -95,6 +95,8 @@ macOS's own screen recorder writes a recording's index only when it stops, so a 
 | 11 | In On the Record's folder On Air writes only its own files. It never changes or removes anything else there. | Tested |
 | 12 | On Air records only between Start and Stop, shows that it is recording the whole time, and sends nothing off the Mac. | Tried by hand. A test checks the core has no network code |
 
+A new Start needs 20 GB; continuing an already accepted recording, including after relaunch, uses the pinned disk guard's fresh-reading threshold of 10,128,000,000 bytes. Relaunch restores its volatile state with `RecoverRecording`. A failed or negative reading finishes capture. Stop or Quit defeats pending recovery and permission replies; a saved Stop keeps its reason without reading disk or stopping the dead edge again.
+
 **Proved** means two things together: a small model of the rule, which a model checker explores in every order of events at small sizes, crashes included, and Go code proved to follow that model. It covers On Air's own decisions. It doesn't cover macOS, the disk or the encoder, which is what the hand checks are for.
 
 ## How it's built
@@ -113,12 +115,12 @@ What On the Record needs from a finished recording:
 
 ## Trying milestone one by hand
 
-Milestone one is done when these checks pass on the owner's Mac.
+Milestone one stays open for retry menu #27, the length guards and these remaining hand checks on the owner's Mac. #65 completes the relaunch plumbing, not these checks. Before rebuilding the running app, a person runs Mac `go test ./...`, `onair selftest` and a short recording delivered whole without omissions. Unavailable Docker/network checks also remain merger work. Record only actual results.
 
 1. Record a 60-minute call. The finished file plays from start to end in On the Record, with every voice on it, and On the Record names the speakers as it does today.
-2. Kill On Air's recorder ten minutes in. Recording carries on by itself, and the finished file has a gap of a few seconds at most.
-3. Kill On Air and its recorder together, as a crash would. When On Air comes back, everything up to the last few seconds reaches On the Record without anyone doing anything.
-4. Hold the power button mid-recording, once. After the Mac restarts, the same is true.
+2. Ten minutes into a recording, use a disposable debug build with symbols and the LLDB seam `expr -- (void)onair_test_interrupt_capture()` described in [SPEC.md](../SPEC.md#capture-restarts), then continue execution. It stops and drains the actual ScreenCaptureKit capture while On Air stays open. Recording must continue automatically on the same target, with selection locked and Stop available through startup. Repeat for display, area and retained window; a fourth interruption must finish once. This controlled interruption does not establish OS-caused failure behavior. On Air has no separate recorder process to kill.
+3. Kill the whole app after a display or area piece closes, then relaunch while that piece is zero through ten minutes old, inclusive. Without Start, the same recording must continue in its original directory on the same target, even with a changed main display. Stop it, then play the one delivered file across the measured gap in QuickTime and On the Record, checking both sounds and the original pieces. Also try a launch after ten minutes, a window recording, an unavailable saved target and a saved Stop: each finishes without capture, with an explanation, and later launches never revive it. Mix relaunches with in-process failures to check the shared three-restart limit, including an empty attempt.
+4. Hold the power button mid-recording, once. After restarting the Mac, launch On Air. If the last closed piece is within ten minutes and the same display or area is available, recording continues automatically; otherwise the saved pieces finish with an explanation. Stop any resumed capture and check the one delivered file and its measured gap in QuickTime and On the Record. Only the open tail may be lost.
 5. Record with the disk nearly full. On Air stops cleanly, hands over what it has, and says why.
 6. Press Stop on a two-hour recording, then break the join on purpose. The menu bar is back to idle in about a second. Nothing reaches On the Record, the menu says what failed and where the pieces are, and every piece is still in the spool. Let the join work again and ask for it from the menu: one file arrives, and nothing else.
 7. Break the join of another recording the same way, damage one of its pieces, then let the join work and ask for it again. One file arrives, with a jump in time where that piece was, the menu says how long, and the damaged piece is still in the spool.

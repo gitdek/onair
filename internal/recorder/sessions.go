@@ -78,18 +78,22 @@ type SessionDriver struct {
 
 	integrated bool
 	progress   func(int, string) error
+	target     func(Target) string
+	launchedAt time.Time
+	recovering int
 
 	opts SessionOptions
 	core *session.Session
 	kept sessionRecord
 
-	handles map[string]*sessionPieces
-	jobs    []sessionJob
-	jobDir  string
-	legacy  []string
-	opening []*sessionPieces
-	working bool
-	done    chan struct{}
+	handles  map[string]*sessionPieces
+	jobs     []sessionJob
+	jobDir   string
+	legacy   []string
+	opening  []*sessionPieces
+	adopting []*sessionPieces
+	working  bool
+	done     chan struct{}
 
 	preflight     bool
 	preflightSent bool
@@ -129,8 +133,8 @@ type sessionJob struct {
 }
 
 // OpenSessions reads every outer, pieces and delivery record before dispatch.
-// Launch and reconciliation never resume capture with this retry policy. Media
-// recovery and finishing run asynchronously, including on the initial launch.
+// Eligible interrupted capture continues in its original directory. Recovery
+// and finishing run asynchronously, including on the initial launch.
 func (a *App) OpenSessions(opts SessionOptions) (*SessionDriver, error) {
 	return a.openSessions(opts, false)
 }
@@ -165,6 +169,7 @@ func (a *App) openSessions(opts SessionOptions, integrated bool) (*SessionDriver
 		}
 	}
 	d := &SessionDriver{integrated: integrated, root: root, opts: opts, core: session.New(sessionCapacity, sessionRetries), handles: make(map[string]*sessionPieces)}
+	d.target = a.recoveryTarget
 	if d.opts.Display == nil {
 		d.opts.Display = func(n SessionNotice) error {
 			if edge == nil {

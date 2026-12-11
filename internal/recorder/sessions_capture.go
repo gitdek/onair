@@ -32,7 +32,7 @@ func (d *SessionDriver) start(c Config, context string) (int, error) {
 		d.mu.Unlock()
 		return 0, errors.New("the session identity space is exhausted")
 	}
-	if d.core.Control.Capture.ID != 0 || d.draining.ID != 0 {
+	if d.core.Control.Capture.ID != 0 || d.draining.ID != 0 || d.recovering != 0 {
 		menu, _ := d.core.RefuseStart(id)
 		err := d.save()
 		d.mu.Unlock()
@@ -50,7 +50,7 @@ func (d *SessionDriver) start(c Config, context string) (int, error) {
 		d.mu.Unlock()
 		return 0, err
 	}
-	if d.quitting || check != d.startCheck || id != d.kept.NextID || d.core.Control.Capture.ID != 0 {
+	if d.quitting || check != d.startCheck || id != d.kept.NextID || d.core.Control.Capture.ID != 0 || d.recovering != 0 {
 		d.mu.Unlock()
 		return 0, errors.New("Start was cancelled or another recording started")
 	}
@@ -220,6 +220,9 @@ func (d *SessionDriver) stop(id int, reason string, quit bool, owner SessionToke
 	if !ok {
 		d.mu.Unlock()
 		return errors.New("the session core refused Stop")
+	}
+	if d.recovering != 0 && (id == 0 || id == d.recovering) {
+		d.endDisk()
 	}
 	c := d.core.Control.Capture
 	if c.ID != 0 && (id == 0 || id == c.ID) {
@@ -405,6 +408,14 @@ func (d *SessionDriver) replaceCapture(old SessionToken) error {
 	if err != nil {
 		return err
 	}
+	return d.startReplacement(h, intent)
+}
+
+// The counted session intent is durable before either pieces boundary or edge
+// dispatch. A cut here consumes the attempt even if it never produces media.
+func (d *SessionDriver) startReplacement(h *sessionPieces, intent CaptureIntent) error {
+	t := intent.Token
+	var err error
 	h.mu.Lock()
 	if d.failed() == nil {
 		err = d.piecesError(h, h.caller.BeginCaptureAt(t.Attempt, intent.RequestedAt))
@@ -453,7 +464,7 @@ func (d *SessionDriver) failPreparation(t SessionToken, reason string) error {
 
 func (d *SessionDriver) captureClosed(id int) error {
 	d.mu.Lock()
-	closed := d.core.Control.Capture.ID == 0 && d.draining.ID == 0
+	closed := d.core.Control.Capture.ID == 0 && d.draining.ID == 0 && d.recovering == 0
 	d.mu.Unlock()
 	if !closed {
 		return nil
